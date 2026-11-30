@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use arrow::datatypes::DataType;
 use std::path::Path;
 
@@ -182,10 +182,6 @@ pub(crate) fn parse_bool_str(s: &str) -> Option<bool> {
     }
 }
 
-fn is_strict_bool_str(s: &str) -> bool {
-    parse_bool_str(s).is_some()
-}
-
 /// Float 推論・スキャン共通のパース。有限の十進表記のみ受理し、nan/inf/infinity は拒否する。
 pub fn parse_finite_float(s: &str) -> Option<f64> {
     if !s
@@ -195,6 +191,34 @@ pub fn parse_finite_float(s: &str) -> Option<f64> {
         return None;
     }
     s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// パース済みのセル値。型推論とスキャンで同じ判定を使うための共通表現。
+pub(crate) enum Cell<'a> {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(&'a str),
+}
+
+/// セルを列型 `dt` でパースする。空文字は NULL(`Ok(None)`)。型に合わない値は `Err`。
+pub(crate) fn parse_cell<'a>(dt: &DataType, val: &'a str) -> Result<Option<Cell<'a>>> {
+    if val.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(match dt {
+        DataType::Int64 => Cell::Int(
+            val.parse::<i64>()
+                .map_err(|_| anyhow!("cannot parse '{}' as i64", val))?,
+        ),
+        DataType::Float64 => Cell::Float(
+            parse_finite_float(val).ok_or_else(|| anyhow!("cannot parse '{}' as f64", val))?,
+        ),
+        DataType::Boolean => Cell::Bool(
+            parse_bool_str(val).ok_or_else(|| anyhow!("cannot parse '{}' as bool", val))?,
+        ),
+        _ => Cell::Str(val),
+    }))
 }
 
 #[derive(Clone)]
@@ -222,13 +246,13 @@ impl ColState {
             return; // null — doesn't constrain type
         }
         self.has_non_empty = true;
-        if self.can_be_bool && !is_strict_bool_str(val) {
+        if self.can_be_bool && parse_cell(&DataType::Boolean, val).is_err() {
             self.can_be_bool = false;
         }
-        if self.can_be_int && val.parse::<i64>().is_err() {
+        if self.can_be_int && parse_cell(&DataType::Int64, val).is_err() {
             self.can_be_int = false;
         }
-        if self.can_be_float && parse_finite_float(val).is_none() {
+        if self.can_be_float && parse_cell(&DataType::Float64, val).is_err() {
             self.can_be_float = false;
         }
     }
