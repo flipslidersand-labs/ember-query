@@ -97,7 +97,6 @@ pub struct HashAggExec {
     /// (function, argument expression, output column name)
     aggs: Vec<(AggFunc, Expr, String)>,
     out_schema: SchemaRef,
-    result: Option<RecordBatch>,
     emitted: bool,
 }
 
@@ -140,7 +139,6 @@ impl HashAggExec {
             group_by,
             aggs,
             out_schema,
-            result: None,
             emitted: false,
         })
     }
@@ -209,14 +207,13 @@ impl HashAggExec {
         }
 
         // Build output RecordBatch
-        let n_rows = key_order.len();
         let mut columns: Vec<ArrayRef> = Vec::new();
 
         // Group-by columns
         // The first `group_by.len()` output fields are the group columns, in order.
         for col_idx in 0..self.group_by.len() {
             let field = self.out_schema.field(col_idx);
-            let arr = build_group_column(field.data_type(), &key_order, col_idx, n_rows)?;
+            let arr = build_group_column(field.data_type(), &key_order, col_idx)?;
             columns.push(arr);
         }
 
@@ -247,10 +244,6 @@ impl Executor for HashAggExec {
             return Ok(None);
         }
         self.emitted = true;
-
-        if let Some(batch) = self.result.take() {
-            return Ok(Some(batch));
-        }
 
         let batch = self.run()?;
         Ok(Some(batch))
@@ -301,7 +294,6 @@ fn build_group_column(
     dt: &DataType,
     key_order: &[Vec<Option<ScalarKey>>],
     col_idx: usize,
-    _n: usize,
 ) -> Result<ArrayRef> {
     match dt {
         DataType::Int64 => {

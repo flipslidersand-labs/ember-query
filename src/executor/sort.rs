@@ -11,9 +11,8 @@ use crate::sql::ast::OrderByItem;
 /// Sort executor — collects all input rows, sorts in-memory, then streams output.
 pub struct SortExec {
     schema: SchemaRef,
-    batches: Vec<RecordBatch>,
-    cursor: usize,
-    done: bool,
+    /// At most one sorted batch; `None` once emitted (or for empty input).
+    sorted: Option<RecordBatch>,
 }
 
 impl SortExec {
@@ -33,9 +32,7 @@ impl SortExec {
         if all_batches.is_empty() {
             return Ok(SortExec {
                 schema,
-                batches: vec![],
-                cursor: 0,
-                done: false,
+                sorted: None,
             });
         }
 
@@ -83,22 +80,14 @@ impl SortExec {
 
         Ok(SortExec {
             schema,
-            batches: vec![sorted],
-            cursor: 0,
-            done: false,
+            sorted: Some(sorted),
         })
     }
 }
 
 impl Executor for SortExec {
     fn next(&mut self) -> Result<Option<RecordBatch>> {
-        if self.done || self.cursor >= self.batches.len() {
-            self.done = true;
-            return Ok(None);
-        }
-        let batch = self.batches[self.cursor].clone();
-        self.cursor += 1;
-        Ok(Some(batch))
+        Ok(self.sorted.take())
     }
 
     fn schema(&self) -> SchemaRef {

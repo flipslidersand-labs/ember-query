@@ -303,10 +303,6 @@ fn merge_schemas(left: &Schema, right: &Schema) -> Schema {
     Schema::new(fields)
 }
 
-// suppress unused import warning for evaluate_bool
-#[allow(unused_imports)]
-use super::evaluate_bool as _;
-
 #[cfg(test)]
 mod key_tests {
     use super::*;
