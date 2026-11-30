@@ -36,7 +36,7 @@ impl ProjectExec {
                     }
                 }
                 SelectItem::Expr(expr, alias) => {
-                    let name = alias.clone().unwrap_or_else(|| expr_name(expr, &in_schema));
+                    let name = alias.clone().unwrap_or_else(|| expr_name(expr));
                     projections.push((name, Proj::Expr(expr.clone())));
                 }
             }
@@ -117,7 +117,7 @@ impl Executor for ProjectExec {
     }
 }
 
-fn expr_name(expr: &Expr, _schema: &Schema) -> String {
+fn expr_name(expr: &Expr) -> String {
     match expr {
         Expr::Column(name) => name.clone(),
         Expr::Literal(val) => format!("{:?}", val),
