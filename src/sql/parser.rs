@@ -13,6 +13,9 @@ pub struct SqlParser;
 const MAX_SQL_LEN: usize = 64 * 1024;
 /// Maximum nesting depth of parentheses plus prefix operators (`NOT`, `-`).
 const MAX_NEST_DEPTH: usize = 128;
+/// Maximum number of JOINs. Each join rebuilds the whole left side, so cost grows
+/// quadratically (200 chained JOINs: 4.36GB RSS, 68s) and ~1500 overflow the stack (#194).
+const MAX_JOINS: usize = 32;
 
 /// Maximum cumulative depth of the expression tree, counting operator chains
 /// (`1+1+...`), comparisons, `NOT`, unary minus, aggregates and parentheses
@@ -169,6 +172,9 @@ fn parse_select_stmt(pair: Pair<Rule>) -> Result<SelectStmt> {
                 bail!("{kind} JOIN is not supported (only [INNER] JOIN)");
             }
             Rule::join_clause => {
+                if joins.len() >= MAX_JOINS {
+                    bail!("SQL has too many JOINs (max {MAX_JOINS})");
+                }
                 joins.push(parse_join_clause(p)?);
             }
             Rule::where_clause => {
@@ -612,6 +618,24 @@ mod tests {
     fn overlong_sql_is_rejected() {
         let sql = format!("SELECT * FROM t WHERE a = '{}'", "x".repeat(MAX_SQL_LEN));
         assert!(parse(&sql).unwrap_err().to_string().contains("too long"));
+    }
+
+    fn chained_join_sql(n: usize) -> String {
+        let mut sql = String::from("SELECT * FROM t0");
+        for i in 1..=n {
+            sql.push_str(&format!(" JOIN t{i} ON t0.id = t{i}.id"));
+        }
+        sql
+    }
+
+    #[test]
+    fn joins_at_limit_parse_and_over_limit_is_rejected() {
+        let s = parse(&chained_join_sql(MAX_JOINS)).unwrap();
+        assert_eq!(s.joins.len(), MAX_JOINS);
+        let err = parse(&chained_join_sql(MAX_JOINS + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too many JOINs"), "{err}");
     }
 
     #[test]
