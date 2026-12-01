@@ -1203,3 +1203,16 @@ fn test_missing_count_column_errors_with_zero_rows() {
     .unwrap_err();
     assert!(err.to_string().contains("nope"), "{err}");
 }
+
+/// #190: JOIN キーの型が Int/Float 以外で食い違うなら 0 行ではなく型エラー。
+#[test]
+fn test_join_key_type_mismatch_is_error() {
+    let err = run_query_in_dir(
+        "q190",
+        &[("a", "id,v\n1,x\n2,y\n"), ("b", "id,w\n1,p\nA2,q\n")],
+        "SELECT * FROM a JOIN b ON a.id = b.id",
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("Int64 == Utf8"), "{msg}");
+}
