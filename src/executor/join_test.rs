@@ -133,7 +133,7 @@ mod tests {
         RecordBatch::try_new(schema, vec![k, Arc::new(Int64Array::from(v))]).unwrap()
     }
 
-    /// ON k = k で結合し、出力バッチ列を返す。
+    /// ON k = k の HashJoinExec を構築する(構築時エラーの検査用)。
     fn try_join(left: Vec<RecordBatch>, right: Vec<RecordBatch>) -> anyhow::Result<HashJoinExec> {
         let on = Expr::BinOp {
             op: BinOp::Eq,
@@ -149,6 +149,7 @@ mod tests {
         )
     }
 
+    /// ON k = k で結合し、出力バッチ列を返す。
     fn run_join(left: Vec<RecordBatch>, right: Vec<RecordBatch>) -> Vec<RecordBatch> {
         let on = Expr::BinOp {
             op: BinOp::Eq,
