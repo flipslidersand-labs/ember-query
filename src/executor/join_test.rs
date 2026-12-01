@@ -134,6 +134,21 @@ mod tests {
     }
 
     /// ON k = k で結合し、出力バッチ列を返す。
+    fn try_join(left: Vec<RecordBatch>, right: Vec<RecordBatch>) -> anyhow::Result<HashJoinExec> {
+        let on = Expr::BinOp {
+            op: BinOp::Eq,
+            left: Box::new(Expr::Column("k".into())),
+            right: Box::new(Expr::Column("k".into())),
+        };
+        let ls = left[0].schema();
+        let rs = right[0].schema();
+        HashJoinExec::new(
+            Box::new(VecExec::new(ls, left)),
+            Box::new(VecExec::new(rs, right)),
+            &on,
+        )
+    }
+
     fn run_join(left: Vec<RecordBatch>, right: Vec<RecordBatch>) -> Vec<RecordBatch> {
         let on = Expr::BinOp {
             op: BinOp::Eq,
@@ -207,10 +222,20 @@ mod tests {
     }
 
     #[test]
-    fn int64_and_utf8_same_text_do_not_match() {
+    fn int64_and_utf8_keys_are_a_type_error() {
+        // #190: 以前は 0 行で通っていた。WHERE と同じく構築時に型エラーにする。
         let l = kv_batch(Arc::new(Int64Array::from(vec![1])), vec![1]);
         let r = kv_batch(Arc::new(StringArray::from(vec!["1"])), vec![2]);
-        assert_eq!(rows(&run_join(vec![l], vec![r])), 0);
+        let err = try_join(vec![l], vec![r]).err().expect("must be an error");
+        assert!(err.to_string().contains("Int64 == Utf8"), "{err}");
+    }
+
+    #[test]
+    fn utf8_and_float64_keys_are_a_type_error() {
+        let l = kv_batch(Arc::new(StringArray::from(vec!["1"])), vec![1]);
+        let r = kv_batch(Arc::new(Float64Array::from(vec![1.0])), vec![2]);
+        let err = try_join(vec![l], vec![r]).err().expect("must be an error");
+        assert!(err.to_string().contains("Utf8 == Float64"), "{err}");
     }
 
     #[test]

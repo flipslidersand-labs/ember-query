@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use arrow::array::ArrayRef;
-use arrow::datatypes::{Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -82,6 +82,21 @@ impl HashJoinExec {
                     names(&rs)
                 ));
             }
+        }
+
+        // Key types must be comparable: same type, or Int64/Float64 (promoted, #130).
+        // Otherwise fail now like WHERE does, instead of silently matching nothing (#190).
+        let lt = ls
+            .field(crate::executor::resolve_column(&ls, &left_col)?)
+            .data_type();
+        let rt = rs
+            .field(crate::executor::resolve_column(&rs, &right_col)?)
+            .data_type();
+        let numeric = |t: &DataType| matches!(t, DataType::Int64 | DataType::Float64);
+        if lt != rt && !(numeric(lt) && numeric(rt)) {
+            return Err(anyhow!(
+                "Invalid comparison operation: {lt} == {rt} (JOIN ON '{left_col} = {right_col}')"
+            ));
         }
 
         // Build side: collect the right input into one batch (input-proportional).
