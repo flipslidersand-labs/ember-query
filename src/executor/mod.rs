@@ -189,25 +189,10 @@ pub fn evaluate(batch: &RecordBatch, expr: &Expr) -> Result<ArrayRef> {
                 }
                 UnaryOp::Neg => {
                     let arr = coerce_null(&arr, &DataType::Int64)?;
-                    // Negate numeric column
-                    if let Some(i64_arr) = arr.as_any().downcast_ref::<Int64Array>() {
-                        let negated: Int64Array = i64_arr
-                            .iter()
-                            .map(|v| {
-                                v.map(|x| {
-                                    x.checked_neg().ok_or_else(|| {
-                                        anyhow!("integer overflow: cannot negate {x}")
-                                    })
-                                })
-                                .transpose()
-                            })
-                            .collect::<Result<_>>()?;
-                        Ok(Arc::new(negated) as ArrayRef)
-                    } else if let Some(f64_arr) = arr.as_any().downcast_ref::<Float64Array>() {
-                        let negated: Float64Array = f64_arr.iter().map(|v| v.map(|x| -x)).collect();
-                        Ok(Arc::new(negated) as ArrayRef)
-                    } else {
-                        Err(anyhow!("NEG requires numeric array"))
+                    match arr.data_type() {
+                        DataType::Int64 | DataType::Float64 => numeric_kernels::neg(&arr)
+                            .map_err(|_| anyhow!("integer overflow: cannot negate {}", i64::MIN)),
+                        _ => Err(anyhow!("NEG requires numeric array")),
                     }
                 }
             }
@@ -265,28 +250,19 @@ fn coerce_null(arr: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
 }
 
 fn make_scalar_array(val: &Value, len: usize) -> Result<ArrayRef> {
-    match val {
-        Value::Int(i) => {
-            let arr: Int64Array = (0..len).map(|_| Some(*i)).collect();
-            Ok(Arc::new(arr) as ArrayRef)
-        }
-        Value::Float(f) => {
-            let arr: Float64Array = (0..len).map(|_| Some(*f)).collect();
-            Ok(Arc::new(arr) as ArrayRef)
-        }
-        Value::Str(s) => {
-            let arr: StringArray = (0..len).map(|_| Some(s.as_str())).collect();
-            Ok(Arc::new(arr) as ArrayRef)
-        }
-        Value::Bool(b) => {
-            let arr: BooleanArray = (0..len).map(|_| Some(*b)).collect();
-            Ok(Arc::new(arr) as ArrayRef)
-        }
-        Value::Null => {
-            let arr: Int64Array = (0..len).map(|_| None).collect();
-            Ok(Arc::new(arr) as ArrayRef)
-        }
-    }
+    Ok(match val {
+        Value::Int(i) => Arc::new(Int64Array::from_value(*i, len)),
+        Value::Float(f) => Arc::new(Float64Array::from_value(*f, len)),
+        Value::Str(s) => Arc::new(StringArray::from_iter_values(std::iter::repeat_n(s, len))),
+        Value::Bool(b) => Arc::new(BooleanArray::from(vec![*b; len])),
+        Value::Null => arrow::array::new_null_array(&DataType::Int64, len),
+    })
+}
+
+fn as_bool<'a>(arr: &'a ArrayRef, op: &str, side: &str) -> Result<&'a BooleanArray> {
+    arr.as_any()
+        .downcast_ref::<BooleanArray>()
+        .ok_or_else(|| anyhow!("{op} requires boolean {side}"))
 }
 
 fn apply_binop(op: &BinOp, l: &ArrayRef, r: &ArrayRef) -> Result<ArrayRef> {
@@ -340,28 +316,14 @@ fn apply_binop(op: &BinOp, l: &ArrayRef, r: &ArrayRef) -> Result<ArrayRef> {
         BinOp::Ge => Ok(Arc::new(kcmp::gt_eq(l, r)?) as ArrayRef),
 
         // Logical
-        BinOp::And => {
-            let la = l
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| anyhow!("AND requires boolean lhs"))?;
-            let ra = r
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| anyhow!("AND requires boolean rhs"))?;
-            Ok(Arc::new(compute::and_kleene(la, ra)?) as ArrayRef)
-        }
-        BinOp::Or => {
-            let la = l
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| anyhow!("OR requires boolean lhs"))?;
-            let ra = r
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| anyhow!("OR requires boolean rhs"))?;
-            Ok(Arc::new(compute::or_kleene(la, ra)?) as ArrayRef)
-        }
+        BinOp::And => Ok(Arc::new(compute::and_kleene(
+            as_bool(l, "AND", "lhs")?,
+            as_bool(r, "AND", "rhs")?,
+        )?) as ArrayRef),
+        BinOp::Or => Ok(Arc::new(compute::or_kleene(
+            as_bool(l, "OR", "lhs")?,
+            as_bool(r, "OR", "rhs")?,
+        )?) as ArrayRef),
     }
 }
 

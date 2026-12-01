@@ -14,12 +14,17 @@ Entries are derived from merged PRs; CI, tests-only, dependency-bump and merge-q
 - Rejection of over-deep expressions and oversized SQL before parsing ([#57](https://github.com/flipslidersand-labs/ember-query/pull/57)).
 - Unsupported JOIN kinds are rejected instead of running as INNER ([#113](https://github.com/flipslidersand-labs/ember-query/pull/113)); JOIN column-not-found errors list both schemas ([#114](https://github.com/flipslidersand-labs/ember-query/pull/114)).
 
+- CSV input limits: a record (including quoted newlines) is capped at 16 MiB and a header at 10000 columns; control characters in terminal output are escaped ([#150](https://github.com/flipslidersand-labs/ember-query/pull/150)), and a quote opens a field only at its start ([#161](https://github.com/flipslidersand-labs/ember-query/pull/161)).
+- Expression depth limit now counts binary-operator chains and parentheses together, and full-width spaces no longer bypass the nesting check ([#137](https://github.com/flipslidersand-labs/ember-query/pull/137), [#148](https://github.com/flipslidersand-labs/ember-query/pull/148)).
+
 ### Changed
 - Schema inference scans all rows ([#107](https://github.com/flipslidersand-labs/ember-query/pull/107)).
 - Duplicate or empty CSV header names are errors ([#99](https://github.com/flipslidersand-labs/ember-query/pull/99)); Bool accepts only `true`/`false` ([#29](https://github.com/flipslidersand-labs/ember-query/pull/29)); short records are padded with `NULL` ([#25](https://github.com/flipslidersand-labs/ember-query/pull/25)).
 - `SUM`/`MIN`/`MAX` preserve type; `SUM`/`AVG` on non-numeric is a type error ([#60](https://github.com/flipslidersand-labs/ember-query/pull/60)); aggregate NULL semantics follow SQL ([#16](https://github.com/flipslidersand-labs/ember-query/pull/16)); mixed Int64/Float64 arithmetic yields Float64 ([#14](https://github.com/flipslidersand-labs/ember-query/pull/14)); Float division by zero is an error like Int ([#84](https://github.com/flipslidersand-labs/ember-query/pull/84)).
 - `ORDER BY`: Boolean keys supported, `NULLS LAST`, total order for NaN ([#46](https://github.com/flipslidersand-labs/ember-query/pull/46)); `MIN`/`MAX` of Float with NaN is row-order independent ([#98](https://github.com/flipslidersand-labs/ember-query/pull/98)).
 - `arrow` 53.4.1 → 60.1.0 ([#68](https://github.com/flipslidersand-labs/ember-query/pull/68)).
+- JOIN produces its output incrementally in bounded batches instead of building all rows first ([#152](https://github.com/flipslidersand-labs/ember-query/pull/152)); an Int64 and a Float64 JOIN key are compared after promotion to Float64 ([#140](https://github.com/flipslidersand-labs/ember-query/pull/140)).
+- Schema inference no longer treats `nan`/`inf`/`infinity` strings as Float64 ([#127](https://github.com/flipslidersand-labs/ember-query/pull/127)).
 
 ### Fixed
 - Aggregate queries dropped SELECT items and ordering ([#74](https://github.com/flipslidersand-labs/ember-query/pull/74)); `ORDER BY` alias in aggregate queries ([#88](https://github.com/flipslidersand-labs/ember-query/pull/88)).
@@ -28,4 +33,6 @@ Entries are derived from merged PRs; CI, tests-only, dependency-bump and merge-q
 - `WHERE NULL` now yields 0 rows ([#85](https://github.com/flipslidersand-labs/ember-query/pull/85)).
 - Table layout broke beyond 1024 rows ([#73](https://github.com/flipslidersand-labs/ember-query/pull/73)); full-width characters misaligned columns ([#90](https://github.com/flipslidersand-labs/ember-query/pull/90)).
 - JOIN: NULL / mistyped keys no longer match ([#62](https://github.com/flipslidersand-labs/ember-query/pull/62)); unique `right_` column names for 3+ table self-joins ([#112](https://github.com/flipslidersand-labs/ember-query/pull/112)); schema-inference errors propagate ([#59](https://github.com/flipslidersand-labs/ember-query/pull/59)).
+- `ORDER BY` aliases of computed expressions, ambiguous column names and same-column spellings ([#141](https://github.com/flipslidersand-labs/ember-query/pull/141), [#147](https://github.com/flipslidersand-labs/ember-query/pull/147), [#170](https://github.com/flipslidersand-labs/ember-query/pull/170)); JOIN errors are final once the output has started ([#170](https://github.com/flipslidersand-labs/ember-query/pull/170)).
+- Four small aggregate/predicate issues from a bug review: empty-input validation, Int `AVG` precision, all-NULL predicates, Float ÷ 0 ([#151](https://github.com/flipslidersand-labs/ember-query/pull/151)).
 - Float64 `GROUP BY` keys keep their type in output ([#24](https://github.com/flipslidersand-labs/ember-query/pull/24)).

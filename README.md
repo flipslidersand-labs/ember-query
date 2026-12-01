@@ -1,5 +1,7 @@
 # ember-query
 
+Release type: `library`
+
 Small vectorized SQL query engine for lightweight analytical workloads on CSV files (Rust).
 
 CSV ファイル向けの軽量分析ワークロード用ベクトル化 SQL クエリエンジン。
@@ -66,6 +68,6 @@ cargo test   # unit + E2E tests / テスト実行
 
 ---
 
-Docs / ドキュメント: [CHANGELOG](CHANGELOG.md) · [spec](docs/spec.md) · [data model](docs/data-model.md) · [tech stack](docs/tech-stack.md) · [ADRs](docs/adr/)
+Docs / ドキュメント: [CHANGELOG](CHANGELOG.md) · [spec](docs/spec.md) · [design](docs/design.md) · [data model](docs/data-model.md) · [tech stack](docs/tech-stack.md) · [ADRs](docs/adr/)
 
 Track progress in [GitHub Issues](https://github.com/flipslidersand-labs/ember-query/issues).

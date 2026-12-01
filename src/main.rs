@@ -1,11 +1,6 @@
-mod catalog;
-mod display;
-mod executor;
-mod planner;
-mod sql;
-
 use anyhow::{Context, Result};
 use clap::Parser;
+use ember_query::{catalog, display, executor, planner, sql};
 use std::path::Path;
 
 #[derive(Parser)]

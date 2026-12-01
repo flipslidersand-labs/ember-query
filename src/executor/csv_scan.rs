@@ -5,7 +5,7 @@ use arrow::record_batch::RecordBatch;
 use std::sync::Arc;
 
 use super::Executor;
-use crate::catalog::TableSchema;
+use crate::catalog::{parse_cell, Cell, TableSchema};
 
 const BATCH_SIZE: usize = 1024;
 
@@ -146,45 +146,27 @@ impl ColBuilder {
         }
     }
 
-    fn append(&mut self, val: &str) -> Result<()> {
+    fn data_type(&self) -> DataType {
         match self {
-            ColBuilder::Int(b) => {
-                if val.is_empty() {
-                    b.append_null();
-                } else {
-                    b.append_value(
-                        val.parse::<i64>()
-                            .map_err(|_| anyhow!("cannot parse '{}' as i64", val))?,
-                    );
-                }
-            }
-            ColBuilder::Float(b) => {
-                if val.is_empty() {
-                    b.append_null();
-                } else {
-                    b.append_value(
-                        crate::catalog::parse_finite_float(val)
-                            .ok_or_else(|| anyhow!("cannot parse '{}' as f64", val))?,
-                    );
-                }
-            }
-            ColBuilder::Bool(b) => {
-                if val.is_empty() {
-                    b.append_null();
-                } else {
-                    b.append_value(
-                        crate::catalog::parse_bool_str(val)
-                            .ok_or_else(|| anyhow!("cannot parse '{}' as bool", val))?,
-                    );
-                }
-            }
-            ColBuilder::Str(b) => {
-                if val.is_empty() {
-                    b.append_null();
-                } else {
-                    b.append_value(val);
-                }
-            }
+            ColBuilder::Int(_) => DataType::Int64,
+            ColBuilder::Float(_) => DataType::Float64,
+            ColBuilder::Bool(_) => DataType::Boolean,
+            ColBuilder::Str(_) => DataType::Utf8,
+        }
+    }
+
+    fn append(&mut self, val: &str) -> Result<()> {
+        let cell = parse_cell(&self.data_type(), val)?;
+        match (self, cell) {
+            (ColBuilder::Int(b), Some(Cell::Int(v))) => b.append_value(v),
+            (ColBuilder::Float(b), Some(Cell::Float(v))) => b.append_value(v),
+            (ColBuilder::Bool(b), Some(Cell::Bool(v))) => b.append_value(v),
+            (ColBuilder::Str(b), Some(Cell::Str(v))) => b.append_value(v),
+            (ColBuilder::Int(b), None) => b.append_null(),
+            (ColBuilder::Float(b), None) => b.append_null(),
+            (ColBuilder::Bool(b), None) => b.append_null(),
+            (ColBuilder::Str(b), None) => b.append_null(),
+            _ => unreachable!("builder and cell type come from the same DataType"),
         }
         Ok(())
     }
