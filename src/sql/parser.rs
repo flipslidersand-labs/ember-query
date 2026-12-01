@@ -570,7 +570,7 @@ mod tests {
         ));
         nested_ok(&format!("SELECT * FROM t WHERE {}a = 1", "NOT ".repeat(n)));
         nested_ok(&format!("SELECT * FROM t WHERE a = {}1", "- ".repeat(n)));
-        nested_ok("SELECT * FROM t WHERE a = '((((((' AND b = \"))))\"");
+        nested_ok("SELECT * FROM t WHERE a = '((((((' AND b = '))))'");
     }
 
     #[test]
@@ -883,7 +883,6 @@ mod tests {
     fn string_literal_quotes_are_stripped() {
         let expected = *bin(BinOp::Eq, col("name"), lit(Value::Str("it".into())));
         assert_eq!(where_of("name = 'it'"), expected);
-        assert_eq!(where_of("name = \"it\""), expected);
     }
 
     #[test]
@@ -1138,6 +1137,20 @@ mod tests {
         }
         // `.` never becomes part of a table name: `a.b` is not a valid table_ref
         assert!(parse("SELECT * FROM a.b").is_err());
+    }
+
+    #[test]
+    fn double_quoted_names_are_syntax_errors_not_strings() {
+        for sql in [
+            "SELECT * FROM a WHERE \"v\" = 'x'",
+            "SELECT \"v\" FROM a",
+            "SELECT \"\" FROM a",
+            "SELECT * FROM a WHERE v = \"x\"",
+        ] {
+            assert!(parse(sql).is_err(), "{sql}");
+        }
+        // single-quoted strings (incl. a double quote inside) still work
+        assert_eq!(sel("'a\"b'"), Expr::Literal(Value::Str("a\"b".into())));
     }
 
     #[test]

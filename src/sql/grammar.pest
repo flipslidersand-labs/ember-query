@@ -152,7 +152,8 @@ null_lit    = { KW_NULL }
 bool_lit    = { KW_TRUE | KW_FALSE }
 float_lit   = @{ "-"? ~ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT* }
 integer_lit = @{ "-"? ~ ASCII_DIGIT+ }
-string_lit  = @{ "'" ~ (!"'" ~ ANY)* ~ "'" | "\"" ~ (!"\"" ~ ANY)* ~ "\"" }
+// Only single quotes: a double-quoted name is a syntax error (not a string, not an identifier)
+string_lit  = @{ "'" ~ (!"'" ~ ANY)* ~ "'" }
 
 // Bare integer used in LIMIT
 integer = @{ ASCII_DIGIT+ }
