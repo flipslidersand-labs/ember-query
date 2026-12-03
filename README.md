@@ -27,6 +27,7 @@ CSV ファイル向けの軽量分析ワークロード用ベクトル化 SQL �
 Limits / 制約:
 - Input is one CSV (schema inferred) / 入力は CSV 1 ファイル(スキーマは自動推定)
 - Float64 推論は有限の十進表記(数字・小数点・指数・符号)のみ。`nan`/`inf`/`infinity` は Float と見なさず、その列は Utf8 になる / Float inference accepts finite decimals only; `nan`/`inf`/`infinity` columns stay Utf8
+- i64 に収まらない整数値(例 `99999999999999999999`)を含む列は、値が丸まらないよう Float64 ではなく Utf8 になる / A column containing an integer literal outside i64 range stays Utf8 instead of being rounded to Float64
 - 端末への出力(表のセル・列名・エラー文・`--explain`)では制御文字(C0/DEL/C1。ESC・改行・タブ・CR を含む)を `\x1b` `\n` `\t` のように可視表記へエスケープする(バックスラッシュ自体は変換しない) / Control characters (C0/DEL/C1, incl. ESC, newline, tab, CR) are escaped (e.g. `\x1b`, `\n`) in terminal output
 - 1 レコード(クォート内改行を含む)は 16 MiB まで、列数は 10000 まで。超えるとエラー / A record (incl. quoted newlines) is limited to 16 MiB and a header to 10000 columns; larger input is an error
 - JOIN は 1 クエリ 32 個まで。超えると構文エラー / At most 32 JOINs per query; more is a syntax error
