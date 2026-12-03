@@ -29,12 +29,77 @@ pub(crate) struct BoundedRead<R> {
     limit: usize,
     state: QState,
     run: usize,
+    /// 見出し行を読み終えたか。
+    header_done: bool,
+    /// これまでの見出し行に クォート外の `,` が無い(= 1 列)間は true。
+    single_col: bool,
+    /// 直前のバイトがレコード境界(行頭にいる)か。
+    line_start: bool,
+    /// 直前のバイトが `\r` か(CRLF を 1 境界として数えるため)。
+    prev_cr: bool,
+    /// 変換後でまだ csv に渡していないバイト。
+    out: Vec<u8>,
+    out_pos: usize,
 }
 
+impl<R> BoundedRead<R> {
+    pub(crate) fn new(inner: R, limit: usize) -> Self {
+        BoundedRead {
+            inner,
+            limit,
+            state: QState::FieldStart,
+            run: 0,
+            header_done: false,
+            single_col: true,
+            line_start: true,
+            prev_cr: false,
+            out: Vec::new(),
+            out_pos: 0,
+        }
+    }
+}
+
+/// csv クレートは空行を読み飛ばすため、1 列 CSV では NULL 行(空行)が消える(#201)。
+/// 見出しが 1 列のとき、データ部の空行を `""`(空欄 1 つ = NULL)に置き換えて渡す。
+/// 行数・行番号は変わらない。複数列 CSV の空行は従来どおり読み飛ばす。
 impl<R: std::io::Read> std::io::Read for BoundedRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        for &b in &buf[..n] {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.out_pos < self.out.len() {
+                let k = buf.len().min(self.out.len() - self.out_pos);
+                buf[..k].copy_from_slice(&self.out[self.out_pos..self.out_pos + k]);
+                self.out_pos += k;
+                return Ok(k);
+            }
+            self.out.clear();
+            self.out_pos = 0;
+            let mut tmp = [0u8; 8192];
+            let n = self.inner.read(&mut tmp[..buf.len().min(8192)])?;
+            if n == 0 {
+                return Ok(0);
+            }
+            self.transform(&tmp[..n])?;
+        }
+    }
+}
+
+impl<R> BoundedRead<R> {
+    fn transform(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        for &b in chunk {
+            let is_nl = matches!(b, b'\n' | b'\r');
+            if self.header_done
+                && self.single_col
+                && self.line_start
+                && is_nl
+                && !(b == b'\n' && self.prev_cr)
+            {
+                self.out.extend_from_slice(b"\"\"");
+            }
+            self.prev_cr = b == b'\r';
+            self.out.push(b);
             use QState::*;
             let (next, boundary) = match (self.state, b) {
                 (FieldStart, b'"') => (Quoted, false),
@@ -45,8 +110,13 @@ impl<R: std::io::Read> std::io::Read for BoundedRead<R> {
                 (_, b',') => (FieldStart, false),
                 _ => (Unquoted, false),
             };
+            if b == b',' && next == FieldStart && !self.header_done {
+                self.single_col = false;
+            }
             self.state = next;
+            self.line_start = boundary;
             if boundary {
+                self.header_done = true;
                 self.run = 0;
                 continue;
             }
@@ -58,7 +128,7 @@ impl<R: std::io::Read> std::io::Read for BoundedRead<R> {
                 ));
             }
         }
-        Ok(n)
+        Ok(())
     }
 }
 
@@ -75,12 +145,7 @@ pub(crate) fn open_reader_with_limit(
     Ok(csv::ReaderBuilder::new()
         .has_headers(true)
         .flexible(true)
-        .from_reader(BoundedRead {
-            inner: file,
-            limit,
-            state: QState::FieldStart,
-            run: 0,
-        }))
+        .from_reader(BoundedRead::new(file, limit)))
 }
 
 /// Column metadata.
@@ -563,12 +628,7 @@ mod tests {
         let mut r = csv::ReaderBuilder::new()
             .has_headers(true)
             .flexible(true)
-            .from_reader(BoundedRead {
-                inner,
-                limit,
-                state: QState::FieldStart,
-                run: 0,
-            });
+            .from_reader(BoundedRead::new(inner, limit));
         let mut n = 0;
         for rec in r.records() {
             rec?;
@@ -586,6 +646,39 @@ mod tests {
         // 上限内なら 1 レコード(クォート内改行を含む)として通る。
         let ok = "a\n\"x\"\"\ny\"\n1\n";
         assert_eq!(count_records_one_byte(ok, 7).unwrap(), 2);
+    }
+
+    #[test]
+    fn single_column_blank_line_is_null_row() {
+        // 1 列 CSV の空行は NULL の 1 レコード(#201)。LF / CRLF / 単独 CR とも。
+        assert_eq!(count_records("x\n1\n\n3\n", 100).unwrap(), 3);
+        assert_eq!(count_records("x\r\n1\r\n\r\n3\r\n", 100).unwrap(), 3);
+        assert_eq!(count_records("x\r1\r\r3\r", 100).unwrap(), 3);
+        assert_eq!(count_records("x\n1\n\n\n3\n", 100).unwrap(), 4);
+        assert_eq!(count_records("x\n1\n3\n", 100).unwrap(), 2);
+        // read が 1 バイトずつでも同じ。
+        assert_eq!(count_records_one_byte("x\n1\n\n3\n", 100).unwrap(), 3);
+        assert_eq!(
+            count_records_one_byte("x\r\n1\r\n\r\n3\r\n", 100).unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn single_column_blank_line_values_are_null() {
+        let f = TmpCsv::new("x\n1\n\n3\n");
+        let mut r = open_reader(&f.0).unwrap();
+        let vals: Vec<String> = r
+            .records()
+            .map(|rec| rec.unwrap().get(0).unwrap().to_string())
+            .collect();
+        assert_eq!(vals, ["1", "", "3"]);
+        assert_eq!(types("x\n1\n\n3\n"), [DataType::Int64]);
+    }
+
+    #[test]
+    fn multi_column_blank_line_is_still_skipped() {
+        assert_eq!(count_records("a,b\n1,2\n\n3,4\n", 100).unwrap(), 2);
     }
 
     #[test]

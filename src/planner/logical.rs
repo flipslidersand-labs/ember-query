@@ -147,6 +147,31 @@ fn check_qualifiers(stmt: &SelectStmt) -> Result<()> {
             anyhow::bail!("duplicate table alias '{t}'");
         }
     }
+    // An ON sees only the tables joined so far: FROM and JOINs up to its own (#202).
+    for (i, j) in stmt.joins.iter().enumerate() {
+        let mut es = vec![&j.on];
+        while let Some(e) = es.pop() {
+            match e {
+                Expr::Column(c) => {
+                    if let Some((q, _)) = c.rsplit_once('.') {
+                        if tables
+                            .iter()
+                            .position(|t| t == q)
+                            .is_some_and(|p| p > i + 1)
+                        {
+                            anyhow::bail!(
+                                "column '{c}' not found in JOIN ON: table '{q}' is not joined yet (tables so far: {:?})",
+                                &tables[..=i + 1]
+                            );
+                        }
+                    }
+                }
+                Expr::BinOp { left, right, .. } => es.extend([&**left, &**right]),
+                Expr::Unary { expr, .. } | Expr::Agg { expr, .. } => es.push(expr),
+                Expr::Literal(_) | Expr::Wildcard => {}
+            }
+        }
+    }
     let mut cols: Vec<&String> = stmt.group_by.iter().collect();
     cols.extend(stmt.order_by.iter().map(|o| &o.column));
     let mut exprs: Vec<&Expr> = stmt
@@ -720,6 +745,18 @@ mod tests {
             LogicalPlan::Join { right_path, .. } => assert_eq!(right_path, "b.csv"),
             other => panic!("expected inner Join, got {:?}", other),
         }
+    }
+
+    /// #202: an ON may only name tables joined so far (FROM and this JOIN's own table).
+    #[test]
+    fn on_with_not_yet_joined_qualifier_is_error() {
+        let err = plan("SELECT a.id FROM a JOIN b ON c.id = b.id JOIN c ON a.id = c.id")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found"), "{err}");
+        assert!(err.contains("'c'"), "{err}");
+        // Already-joined tables stay usable in a later ON.
+        plan("SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id").unwrap();
     }
 
     #[test]

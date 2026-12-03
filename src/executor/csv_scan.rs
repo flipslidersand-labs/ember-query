@@ -389,6 +389,7 @@ mod tests {
 
     #[test]
     fn bool_column_accepts_true_false_case_insensitive() {
+        // 1 列 CSV の末尾の空行は NULL の 1 行(#201)。
         let f = TmpCsv::new("b\nTrue\nFALSE\ntrue\n\n");
         let batches = scan_all(&f, schema_of(&[("b", DataType::Boolean)])).unwrap();
         let a = batches[0]
@@ -399,7 +400,7 @@ mod tests {
         let got: Vec<Option<bool>> = (0..a.len())
             .map(|i| if a.is_null(i) { None } else { Some(a.value(i)) })
             .collect();
-        assert_eq!(got, vec![Some(true), Some(false), Some(true)]);
+        assert_eq!(got, vec![Some(true), Some(false), Some(true), None]);
     }
 
     #[test]
