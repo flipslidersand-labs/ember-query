@@ -342,7 +342,7 @@ pub fn build_executor(plan: LogicalPlan) -> Result<Box<dyn Executor>> {
         )?)),
         LogicalPlan::Filter { input, predicate } => {
             let child = build_executor(*input)?;
-            Ok(Box::new(filter::FilterExec::new(child, predicate)))
+            Ok(Box::new(filter::FilterExec::new(child, predicate)?))
         }
         LogicalPlan::Project { input, exprs } => {
             let child = build_executor(*input)?;
