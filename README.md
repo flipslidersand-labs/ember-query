@@ -31,6 +31,7 @@ Limits / 制約:
 - 1 レコード(クォート内改行を含む)は 16 MiB まで、列数は 10000 まで。超えるとエラー / A record (incl. quoted newlines) is limited to 16 MiB and a header to 10000 columns; larger input is an error
 - JOIN は 1 クエリ 32 個まで。超えると構文エラー / At most 32 JOINs per query; more is a syntax error
 - ダブルクォート `"..."` は未対応(引用識別子にも文字列にもならず構文エラー)。文字列はシングルクォート `'...'` / Double quotes `"..."` are not supported (syntax error; neither identifier nor string); use single quotes for strings
+- 1 列だけの CSV では、データ部の空行(末尾の空行も)は NULL の 1 行として数える(複数列 CSV の空行は読み飛ばす) / In a single-column CSV a blank data line is one NULL row (blank lines in multi-column CSVs are skipped)
 - JOIN 先は `<表名>.csv` を入力 CSV と同じディレクトリから探す(無ければエラー)
 - JOIN 先の `<表名>.csv` がシンボリックリンクならリンク先をそのまま読む。入力ディレクトリは信頼できる(他者が書き込めない)ものを前提とする / A JOIN `<table>.csv` that is a symlink is followed as-is; the input directory is assumed trusted (not writable by others)
 - JOIN で列名が重なると右側は `right_` 接頭辞になる(例: `right_name`)
