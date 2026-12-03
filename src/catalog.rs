@@ -317,6 +317,16 @@ impl ColState {
         if self.can_be_int && parse_cell(&DataType::Int64, val).is_err() {
             self.can_be_int = false;
         }
+        // i64 に収まらない整数リテラルは Float64 に丸めず、列全体を Utf8 にする
+        if self.can_be_float {
+            let digits = val.strip_prefix(['+', '-']).unwrap_or(val);
+            if !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && val.parse::<i64>().is_err()
+            {
+                self.can_be_float = false;
+            }
+        }
         if self.can_be_float && parse_cell(&DataType::Float64, val).is_err() {
             self.can_be_float = false;
         }
@@ -388,6 +398,15 @@ mod tests {
                 DataType::Boolean
             ]
         );
+    }
+
+    #[test]
+    fn i64_overflow_integer_makes_column_utf8() {
+        let t =
+            types("a,b,c\n9007199254740993,1.5,5\n99999999999999999999,2,-99999999999999999999\n");
+        assert_eq!(t, vec![DataType::Utf8, DataType::Float64, DataType::Utf8]);
+        let t = types("a\n1.5\n99999999999999999999\n");
+        assert_eq!(t, vec![DataType::Utf8]);
     }
 
     #[test]

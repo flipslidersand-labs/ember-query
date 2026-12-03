@@ -603,6 +603,30 @@ fn test_order_by_ambiguous_with_expr_alias_is_error() {
     assert!(err.contains("ambiguous"), "{err}");
 }
 
+/// ORDER BY a name that two SELECT items alias differently is ambiguous, not a
+/// silent sort by the first one (#200). Repeating the same expression is fine.
+#[test]
+fn test_order_by_duplicate_alias_is_ambiguous() -> Result<()> {
+    let files = [("d", "a,b\n2,1\n1,2\n3,0\n")];
+    for (tag, sql) in [
+        ("p", "SELECT a AS x, b AS x FROM d ORDER BY x"),
+        ("e", "SELECT a+0 AS x, b+0 AS x FROM d ORDER BY x"),
+        ("m", "SELECT a AS x, b+0 AS x FROM d ORDER BY x"),
+    ] {
+        let err = run_query_in_dir(&format!("dupalias_{tag}"), &files, sql)
+            .expect_err(sql)
+            .to_string();
+        assert!(err.contains("'x' is ambiguous"), "{sql}: {err}");
+    }
+    let rows = rows_of(&run_query_in_dir(
+        "dupalias_same",
+        &files,
+        "SELECT a AS x, a AS x FROM d ORDER BY x",
+    )?);
+    assert_eq!(rows, vec![vec!["1", "1"], vec!["2", "2"], vec!["3", "3"]]);
+    Ok(())
+}
+
 /// Run `sql` over CSVs `<table>.csv` written to a fresh temp dir; the first
 /// file is the FROM table, the rest are resolved as JOIN tables.
 fn run_query_in_dir(tag: &str, files: &[(&str, &str)], sql: &str) -> Result<Vec<RecordBatch>> {
