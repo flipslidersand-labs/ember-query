@@ -112,6 +112,24 @@ fn missing_join_csv_keeps_not_found_error() {
 }
 
 #[test]
+fn where_unknown_column_errors_on_header_only_csv() {
+    let cwd = scratch_dir();
+    std::fs::write(cwd.join("e.csv"), "id,name\n").unwrap();
+    let out = run(
+        &cwd,
+        &cwd.join("e.csv"),
+        "SELECT COUNT(*) FROM e WHERE nope = 1",
+        false,
+    );
+    assert!(!out.status.success(), "stdout: {}", text(&out.stdout));
+    assert!(
+        text(&out.stderr).contains("not found"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
 fn nfc_and_nfd_identifiers_match_headers_either_way() {
     let nfc = "\u{30AC}";
     let nfd = "\u{30AB}\u{3099}";

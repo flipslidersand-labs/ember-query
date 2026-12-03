@@ -3,7 +3,7 @@ use arrow::compute;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 
-use super::{evaluate_bool, Executor};
+use super::{evaluate, evaluate_bool, Executor};
 use crate::sql::ast::Expr;
 
 pub struct FilterExec {
@@ -12,8 +12,11 @@ pub struct FilterExec {
 }
 
 impl FilterExec {
-    pub fn new(input: Box<dyn Executor>, predicate: Expr) -> Self {
-        Self { input, predicate }
+    pub fn new(input: Box<dyn Executor>, predicate: Expr) -> Result<Self> {
+        // 入力が 0 行でも存在しない列を検出するため、空バッチで述語を 1 回評価する
+        let empty = RecordBatch::new_empty(input.schema());
+        evaluate(&empty, &predicate)?;
+        Ok(Self { input, predicate })
     }
 }
 
@@ -102,6 +105,7 @@ mod tests {
             }),
             pred,
         )
+        .unwrap()
     }
 
     fn values(b: &RecordBatch) -> Vec<Option<i64>> {
@@ -155,6 +159,24 @@ mod tests {
         let out = f.next().unwrap().unwrap();
         assert_eq!(values(&out), vec![Some(8)]);
         assert!(f.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn unknown_column_errors_even_on_empty_input() {
+        let pred = Expr::BinOp {
+            op: BinOp::Eq,
+            left: Box::new(Expr::Column("nope".into())),
+            right: Box::new(Expr::Literal(Value::Int(1))),
+        };
+        let res = FilterExec::new(
+            Box::new(VecExec {
+                schema: schema(),
+                batches: vec![],
+            }),
+            pred,
+        );
+        let err = res.err().expect("must fail on unknown column");
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 
     #[test]
