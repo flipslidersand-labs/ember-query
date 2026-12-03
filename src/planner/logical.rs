@@ -217,6 +217,8 @@ pub fn build(
         };
     }
 
+    check_order_alias_unique(&stmt.select, &stmt.order_by)?;
+
     // 4. Determine whether there are aggregates in the SELECT list.
     let aggs: Vec<(AggFunc, Expr, String)> = collect_aggs(&stmt.select);
 
@@ -280,6 +282,29 @@ pub fn build(
     }
 
     Ok(plan)
+}
+
+/// An ORDER BY key naming an alias that two SELECT items give to different
+/// expressions is ambiguous; resolving by name would silently pick the first.
+/// Repeating the same expression under one alias is not.
+fn check_order_alias_unique(select: &[SelectItem], order_by: &[OrderByItem]) -> Result<()> {
+    for o in order_by {
+        let hits: Vec<&Expr> = select
+            .iter()
+            .filter_map(|i| match i {
+                SelectItem::Expr(e, Some(a)) if *a == o.column => Some(e),
+                _ => None,
+            })
+            .collect();
+        if hits.iter().any(|e| **e != *hits[0]) {
+            anyhow::bail!(
+                "column '{}' is ambiguous: matches {} SELECT items with that alias",
+                o.column,
+                hits.len()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Validate an aggregate query's SELECT list and rewrite it as a Project over
