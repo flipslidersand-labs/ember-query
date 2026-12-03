@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn only_empty_batch_returns_none() {
-        // A non-boolean predicate would error if the empty batch were evaluated.
+        // Empty batches are skipped at runtime; a non-boolean predicate must not be the cause of an error here.
         let mut f = exec(vec![batch(vec![])], Expr::Column("x".into()));
         assert!(f.next().unwrap().is_none());
     }
