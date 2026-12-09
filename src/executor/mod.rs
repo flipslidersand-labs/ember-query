@@ -1,3 +1,4 @@
+pub mod bind;
 pub mod csv_scan;
 pub mod filter;
 pub mod hash_agg;

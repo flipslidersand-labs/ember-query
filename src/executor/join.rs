@@ -10,7 +10,7 @@ use crate::sql::ast::Expr;
 
 /// Hash inner join executor.
 ///
-/// Builds a hash map from the right (probe) side keyed by a hash of all right-side
+/// Builds a hash map from the right (build) side keyed by a hash of all right-side
 /// values in the ON equality column, then probes with each left row.
 ///
 /// For Phase 5 the ON expr must be `left_col = right_col`.
@@ -122,7 +122,7 @@ impl HashJoinExec {
             }
         }
 
-        // Build merged schema (left || right, with "right." prefix on name conflicts)
+        // Build merged schema (left || right, with "right_"/"right2_".. prefix on name conflicts)
         let schema = Arc::new(merge_schemas(&left.schema(), &right_schema));
 
         Ok(HashJoinExec {

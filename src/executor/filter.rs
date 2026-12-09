@@ -3,19 +3,19 @@ use arrow::compute;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 
-use super::{evaluate, evaluate_bool, Executor};
+use super::bind::{bind_predicate, BoundPredicate};
+use super::Executor;
 use crate::sql::ast::Expr;
 
 pub struct FilterExec {
     input: Box<dyn Executor>,
-    predicate: Expr,
+    predicate: BoundPredicate,
 }
 
 impl FilterExec {
     pub fn new(input: Box<dyn Executor>, predicate: Expr) -> Result<Self> {
-        // 入力が 0 行でも存在しない列を検出するため、空バッチで述語を 1 回評価する
-        let empty = RecordBatch::new_empty(input.schema());
-        evaluate(&empty, &predicate)?;
+        // 列の存在と真偽値型を構築時に 1 回検査する(入力が 0 行でも走る)
+        let predicate = bind_predicate(predicate, input.schema())?;
         Ok(Self { input, predicate })
     }
 }
@@ -33,7 +33,7 @@ impl Executor for FilterExec {
                     if batch.num_rows() == 0 {
                         continue;
                     }
-                    let mask = evaluate_bool(&batch, &self.predicate)?;
+                    let mask = self.predicate.eval(&batch)?;
                     let filtered = filter_batch(&batch, &mask)?;
                     if filtered.num_rows() > 0 {
                         return Ok(Some(filtered));
@@ -148,8 +148,14 @@ mod tests {
 
     #[test]
     fn non_boolean_predicate_is_error() {
-        let mut f = exec(vec![batch(vec![Some(1)])], Expr::Column("x".into()));
-        let err = f.next().unwrap_err();
+        let res = FilterExec::new(
+            Box::new(VecExec {
+                schema: schema(),
+                batches: vec![batch(vec![Some(1)])],
+            }),
+            Expr::Column("x".into()),
+        );
+        let err = res.err().expect("must fail at construction");
         assert!(err.to_string().contains("boolean"), "{err}");
     }
 
@@ -180,9 +186,21 @@ mod tests {
     }
 
     #[test]
+    fn non_boolean_predicate_errors_even_on_empty_input() {
+        let res = FilterExec::new(
+            Box::new(VecExec {
+                schema: schema(),
+                batches: vec![],
+            }),
+            Expr::Column("x".into()),
+        );
+        let err = res.err().expect("must fail on non-boolean predicate");
+        assert!(err.to_string().contains("boolean"), "{err}");
+    }
+
+    #[test]
     fn only_empty_batch_returns_none() {
-        // Empty batches are skipped at runtime; a non-boolean predicate must not be the cause of an error here.
-        let mut f = exec(vec![batch(vec![])], Expr::Column("x".into()));
+        let mut f = exec(vec![batch(vec![])], gt(5));
         assert!(f.next().unwrap().is_none());
     }
 }
