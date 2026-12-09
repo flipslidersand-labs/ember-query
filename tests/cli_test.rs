@@ -130,6 +130,24 @@ fn where_unknown_column_errors_on_header_only_csv() {
 }
 
 #[test]
+fn where_non_boolean_errors_on_header_only_csv() {
+    let cwd = scratch_dir();
+    std::fs::write(cwd.join("e.csv"), "price\n").unwrap();
+    let out = run(
+        &cwd,
+        &cwd.join("e.csv"),
+        "SELECT * FROM e WHERE price",
+        false,
+    );
+    assert!(!out.status.success(), "stdout: {}", text(&out.stdout));
+    assert!(
+        text(&out.stderr).contains("boolean"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
 fn nfc_and_nfd_identifiers_match_headers_either_way() {
     let nfc = "\u{30AC}";
     let nfd = "\u{30AB}\u{3099}";
