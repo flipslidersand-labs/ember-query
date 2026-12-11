@@ -99,7 +99,8 @@ fn field_tag(f: &Field) -> Option<(&str, &str)> {
 /// Candidates by source-table tag. `t.col` on a schema tagged with table `t`
 /// matches only `t`'s `col`; a bare `col` matches every table's `col` plus an
 /// exact field name. `None` (tags cannot decide: untagged schema, unknown
-/// qualifier, or no tagged match for a bare name) falls back to name matching.
+/// qualifier on an untagged schema, or no tagged match for a bare name) falls
+/// back to name matching. On a tagged schema an unknown qualifier matches nothing.
 fn tagged_hits(schema: &Schema, name: &str) -> Option<Vec<usize>> {
     let tags: Vec<_> = schema.fields().iter().map(|f| field_tag(f)).collect();
     let (table, col) = match name.rsplit_once('.') {
@@ -107,7 +108,8 @@ fn tagged_hits(schema: &Schema, name: &str) -> Option<Vec<usize>> {
         None => (None, name),
     };
     if table.is_some() && !tags.iter().flatten().any(|(t, _)| Some(*t) == table) {
-        return None;
+        // Tagged schema, qualifier no tag names: no match (never a name fallback).
+        return tags.iter().any(Option::is_some).then(Vec::new);
     }
     let hits: Vec<usize> = (0..tags.len())
         .filter(|&i| match tags[i] {
@@ -968,5 +970,23 @@ mod resolve_column_tests {
         // A lone `right_x` column is not a fallback target for `t.x`.
         let lone = schema(&["right_x"]);
         assert!(resolve_column(&lone, "t.x").is_err());
+    }
+
+    #[test]
+    fn unknown_qualifier_on_tagged_schema_is_not_found() {
+        let tagged =
+            |n: &str, t: &str| super::tag_field(Field::new(n, DataType::Int64, true), t, n);
+        // `id` is tagged with table `a`; `total` is an untagged computed column.
+        let s = Schema::new(vec![
+            tagged("id", "a"),
+            Field::new("total", DataType::Int64, true),
+        ]);
+        // A qualifier no tag names must not fall back to a same-named column.
+        for name in ["b.id", "b.total"] {
+            let err = resolve_column(&s, name).unwrap_err().to_string();
+            assert!(err.contains(&format!("column '{name}' not found")), "{err}");
+        }
+        assert_eq!(resolve_column(&s, "a.id").unwrap(), 0);
+        assert_eq!(resolve_column(&s, "total").unwrap(), 1);
     }
 }
