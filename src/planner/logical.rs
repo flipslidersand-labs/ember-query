@@ -242,60 +242,37 @@ pub fn build(
         };
     }
 
-    check_order_alias_unique(&stmt.select, &stmt.order_by)?;
-
-    // 4. Determine whether there are aggregates in the SELECT list.
+    // 4. SELECT list. For aggregate queries it is rewritten as a Project over
+    // the Aggregate output (SELECT-list order, unselected group columns dropped).
     let aggs: Vec<(AggFunc, Expr, String)> = collect_aggs(&stmt.select);
-
-    // For aggregate queries the Project (SELECT-list order, group columns the
-    // user did not select dropped) goes above Sort so ORDER BY can still use
-    // any Aggregate output column.
-    let mut agg_project = None;
     let nested_agg = stmt
         .select
         .iter()
         .any(|i| matches!(i, SelectItem::Expr(e, _) if contains_agg(e)));
+    let mut items = stmt.select.clone();
     if !aggs.is_empty() || !stmt.group_by.is_empty() || nested_agg {
-        let items = agg_select_list(&stmt.select, &stmt.group_by)?;
-        agg_project = Some(items);
+        items = agg_select_list(&stmt.select, &stmt.group_by)?;
         check_unique_agg_outputs(&stmt.group_by, &aggs)?;
         plan = LogicalPlan::Aggregate {
             input: Box::new(plan),
             group_by: stmt.group_by.clone(),
             aggs,
         };
-        if orders_by_expr_alias(&stmt.select, &stmt.order_by) {
-            // An alias of a computed expression only exists after the Project.
-            let items = agg_project.take().unwrap_or_default();
-            plan = sort_over_project(plan, items, &stmt.order_by)?;
-        } else {
-            plan = sort_node(plan, &resolve_order_aliases(&stmt.select, &stmt.order_by));
-        }
-    } else if let Some(order_by) = hidden_order_by(&stmt.select, &stmt.order_by) {
-        if orders_by_expr_alias(&stmt.select, &stmt.order_by) {
-            plan = sort_over_project(plan, stmt.select.clone(), &stmt.order_by)?;
-        } else {
-            // 5/6. ORDER BY refers to columns the SELECT list drops: sort the
-            // Project's input, then project.
-            plan = LogicalPlan::Project {
-                input: Box::new(sort_node(plan, &order_by)),
-                exprs: stmt.select.clone(),
-            };
-        }
-    } else {
-        // 5/6. Project (non-aggregate), then Sort on its output
-        plan = LogicalPlan::Project {
-            input: Box::new(plan),
-            exprs: stmt.select.clone(),
-        };
-        plan = sort_node(plan, &stmt.order_by);
     }
 
-    if let Some(exprs) = agg_project {
+    // 5/6. Project and Sort. ORDER BY keys are bound by position in one place
+    // (`sort_over_project`); `*` has no positions, so it sorts the output.
+    if stmt.order_by.is_empty() || items.iter().any(|i| matches!(i, SelectItem::Wildcard)) {
+        for o in &stmt.order_by {
+            alias_item(&items, &o.column)?;
+        }
         plan = LogicalPlan::Project {
             input: Box::new(plan),
-            exprs,
+            exprs: items,
         };
+        plan = sort_node(plan, &stmt.order_by);
+    } else {
+        plan = sort_over_project(plan, items, &stmt.order_by)?;
     }
 
     // 7. Limit
@@ -307,29 +284,6 @@ pub fn build(
     }
 
     Ok(plan)
-}
-
-/// An ORDER BY key naming an alias that two SELECT items give to different
-/// expressions is ambiguous; resolving by name would silently pick the first.
-/// Repeating the same expression under one alias is not.
-fn check_order_alias_unique(select: &[SelectItem], order_by: &[OrderByItem]) -> Result<()> {
-    for o in order_by {
-        let hits: Vec<&Expr> = select
-            .iter()
-            .filter_map(|i| match i {
-                SelectItem::Expr(e, Some(a)) if *a == o.column => Some(e),
-                _ => None,
-            })
-            .collect();
-        if hits.iter().any(|e| **e != *hits[0]) {
-            anyhow::bail!(
-                "column '{}' is ambiguous: matches {} SELECT items with that alias",
-                o.column,
-                hits.len()
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Validate an aggregate query's SELECT list and rewrite it as a Project over
@@ -396,18 +350,6 @@ fn check_grouped(expr: &Expr, group_by: &[String]) -> Result<()> {
     }
 }
 
-/// True when an ORDER BY key names the alias of a computed (non-column,
-/// non-aggregate) SELECT expression. Such a key shadows any input column of
-/// the same name and can only be resolved on the Project's output.
-fn orders_by_expr_alias(select: &[SelectItem], order_by: &[OrderByItem]) -> bool {
-    order_by.iter().any(|o| {
-        select.iter().any(|i| {
-            matches!(i, SelectItem::Expr(e, Some(a))
-                if *a == o.column && !matches!(e, Expr::Column(_) | Expr::Agg { .. }))
-        })
-    })
-}
-
 /// Project(items + ORDER BY columns the items drop) -> Sort -> Project back to
 /// `items`' output names, so aliases and hidden input columns both resolve.
 fn sort_over_project(
@@ -428,7 +370,7 @@ fn sort_over_project(
         })
         .collect();
     let n = items.len();
-    // Callers never pass `*` (hidden_order_by and agg_select_list rule it out).
+    // Callers never pass `*` (`build` and agg_select_list rule it out).
     let mut wide: Vec<SelectItem> = items
         .iter()
         .enumerate()
@@ -442,10 +384,9 @@ fn sort_over_project(
     let keys: Vec<OrderByItem> = order_by
         .iter()
         .map(|o| {
-            let hit = items
-                .iter()
-                .position(|i| matches!(i, SelectItem::Expr(_, Some(a)) if *a == o.column))
-                .map_or_else(|| unique_column_item(&items, &o.column), |i| Ok(Some(i)))?;
+            let hit = alias_item(&items, &o.column).and_then(|hit| {
+                hit.map_or_else(|| unique_column_item(&items, &o.column), |i| Ok(Some(i)))
+            })?;
             let idx = hit.unwrap_or_else(|| {
                 wide.push(SelectItem::Expr(
                     Expr::Column(o.column.clone()),
@@ -475,6 +416,28 @@ fn sort_over_project(
             .take(n)
             .collect(),
     })
+}
+
+/// Index of the SELECT item an ORDER BY key names as its alias. Two items giving
+/// the alias to different expressions is ambiguous; repeating the same
+/// expression under one alias is not.
+fn alias_item(items: &[SelectItem], key: &str) -> Result<Option<usize>> {
+    let hits: Vec<(usize, &Expr)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| match item {
+            SelectItem::Expr(e, Some(a)) if a == key => Some((i, e)),
+            _ => None,
+        })
+        .collect();
+    if hits.iter().any(|(_, e)| **e != *hits[0].1) {
+        anyhow::bail!(
+            "column '{}' is ambiguous: matches {} SELECT items with that alias",
+            key,
+            hits.len()
+        );
+    }
+    Ok(hits.first().map(|(i, _)| *i))
 }
 
 /// Index of the unaliased column item an ORDER BY key names. Several distinct
@@ -512,55 +475,6 @@ fn sort_node(input: LogicalPlan, order_by: &[OrderByItem]) -> LogicalPlan {
         input: Box::new(input),
         order_by: order_by.to_vec(),
     }
-}
-
-/// If some ORDER BY key is not an output column of the (non-aggregate)
-/// SELECT list, return the keys rewritten to resolve against the Project's
-/// input: an alias of a plain column maps to that column, other keys are kept.
-/// Returns None when every key resolves in the output (Sort stays above).
-fn hidden_order_by(select: &[SelectItem], order_by: &[OrderByItem]) -> Option<Vec<OrderByItem>> {
-    if order_by.is_empty() || select.iter().any(|i| matches!(i, SelectItem::Wildcard)) {
-        return None;
-    }
-    let out_name = |item: &SelectItem| match item {
-        SelectItem::Expr(_, Some(alias)) => Some((alias.clone(), true)),
-        SelectItem::Expr(Expr::Column(c), None) => Some((c.clone(), false)),
-        _ => None,
-    };
-    let names: Vec<(String, bool)> = select.iter().filter_map(out_name).collect();
-    // An alias matches only its exact name: `t1.v` must not hit `... AS v`.
-    let in_output = |col: &str| {
-        names.iter().any(|(n, aliased)| {
-            if *aliased {
-                n == col
-            } else {
-                same_column(n, col)
-            }
-        })
-    };
-    if order_by.iter().all(|o| in_output(&o.column)) {
-        return None;
-    }
-    Some(resolve_order_aliases(select, order_by))
-}
-
-/// Rewrite ORDER BY keys that name the alias of a plain-column SELECT item to
-/// that source column; other keys are kept. Shared by the aggregate and
-/// non-aggregate paths.
-fn resolve_order_aliases(select: &[SelectItem], order_by: &[OrderByItem]) -> Vec<OrderByItem> {
-    order_by
-        .iter()
-        .map(|o| {
-            let source = select.iter().find_map(|i| match i {
-                SelectItem::Expr(Expr::Column(c), Some(a)) if *a == o.column => Some(c),
-                _ => None,
-            });
-            OrderByItem {
-                column: source.cloned().unwrap_or_else(|| o.column.clone()),
-                ..o.clone()
-            }
-        })
-        .collect()
 }
 
 /// Extract aggregate calls from the SELECT list.
@@ -644,7 +558,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             shape(&p),
-            vec!["Limit", "Sort", "Project", "Filter", "Join", "Scan"]
+            vec!["Limit", "Project", "Sort", "Project", "Filter", "Join", "Scan"]
         );
     }
 
@@ -659,7 +573,15 @@ mod tests {
         let p = plan("SELECT COUNT(*) FROM a WHERE id > 1 ORDER BY agg_0 LIMIT 1").unwrap();
         assert_eq!(
             shape(&p),
-            vec!["Limit", "Project", "Sort", "Aggregate", "Filter", "Scan"]
+            vec![
+                "Limit",
+                "Project",
+                "Sort",
+                "Project",
+                "Aggregate",
+                "Filter",
+                "Scan"
+            ]
         );
     }
 
@@ -811,30 +733,33 @@ mod tests {
     }
 
     #[test]
-    fn order_by_hidden_column_sorts_below_project() {
+    fn order_by_hidden_column_sorts_between_two_projects() {
         let p = plan("SELECT name FROM a ORDER BY id LIMIT 2").unwrap();
-        assert_eq!(shape(&p), vec!["Limit", "Project", "Sort", "Scan"]);
+        assert_eq!(
+            shape(&p),
+            vec!["Limit", "Project", "Sort", "Project", "Scan"]
+        );
     }
 
     #[test]
-    fn order_by_output_column_or_alias_stays_above_project() {
+    fn order_by_output_column_or_alias_binds_by_position() {
         let p = plan("SELECT name FROM a ORDER BY name").unwrap();
-        assert_eq!(shape(&p), vec!["Sort", "Project", "Scan"]);
+        assert_eq!(shape(&p), vec!["Project", "Sort", "Project", "Scan"]);
         let p = plan("SELECT name AS n FROM a ORDER BY n").unwrap();
-        assert_eq!(shape(&p), vec!["Sort", "Project", "Scan"]);
+        assert_eq!(shape(&p), vec!["Project", "Sort", "Project", "Scan"]);
         let p = plan("SELECT * FROM a ORDER BY id").unwrap();
         assert_eq!(shape(&p), vec!["Sort", "Project", "Scan"]);
     }
 
     #[test]
-    fn order_by_alias_mixed_with_hidden_column_maps_alias_to_source() {
+    fn order_by_alias_mixed_with_hidden_column_binds_internal_names() {
         let p = plan("SELECT name AS n FROM a ORDER BY id, n").unwrap();
-        assert_eq!(shape(&p), vec!["Project", "Sort", "Scan"]);
+        assert_eq!(shape(&p), vec!["Project", "Sort", "Project", "Scan"]);
         match &p {
             LogicalPlan::Project { input, .. } => match input.as_ref() {
                 LogicalPlan::Sort { order_by, .. } => {
                     let cols: Vec<&str> = order_by.iter().map(|o| o.column.as_str()).collect();
-                    assert_eq!(cols, vec!["id", "name"]);
+                    assert_eq!(cols, vec!["__ob_1", "__ob_0"]);
                 }
                 _ => panic!("expected Sort"),
             },
@@ -858,10 +783,11 @@ mod tests {
     #[test]
     fn explain_simple_plan_format() {
         let p = plan("SELECT id FROM a ORDER BY id DESC, name LIMIT 3").unwrap();
-        // `name` is not selected, so Sort moves below Project (#42).
+        // Keys are bound by position to internal names (#212).
         let expected = "Limit [3]\n  \
                         Project [1 exprs]\n    \
-                        Sort [\"id DESC, name ASC\"]\n      \
+                        Sort [\"__ob_0 DESC, __ob_1 ASC\"]\n      \
+                        Project [2 exprs]\n        \
                         Scan [a.csv] columns=[id:Int64, name:Utf8]";
         assert_eq!(p.explain(0), expected);
     }
