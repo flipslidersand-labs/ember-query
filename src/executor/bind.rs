@@ -4,11 +4,12 @@
 //! 0 行入力でも列の存在と述語の型が検査される。
 
 use anyhow::{anyhow, Result};
+use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
 use super::{evaluate, evaluate_bool, resolve_column};
-use crate::sql::ast::{Expr, Value};
+use crate::sql::ast::{AggFunc, Expr, Value};
 
 /// スキーマに対して検査済みの真偽値述語。
 pub struct BoundPredicate {
@@ -44,6 +45,66 @@ pub fn bind_projection(expr: &Expr, schema: &SchemaRef) -> Result<Option<DataTyp
     }
     let empty = RecordBatch::new_empty(schema.clone());
     Ok(Some(evaluate(&empty, expr)?.data_type().clone()))
+}
+
+/// 列名を `schema` に対して束縛し、列の添字を返す。列が無い・曖昧な場合は Err。
+pub fn bind_column(schema: &SchemaRef, column: &str) -> Result<usize> {
+    resolve_column(schema, column)
+}
+
+/// スキーマに対して検査済みの集約引数。
+pub struct BoundAggArg {
+    /// 引数が単純な列参照のときの添字(バッチごとの名前解決を避ける)
+    column: Option<usize>,
+    /// 集約の出力型
+    pub out_type: DataType,
+}
+
+/// 集約の引数式を `schema` に対して束縛する。列が無い・型が合わない場合は Err。
+/// 引数の型は空バッチで 1 回評価して得る。
+pub fn bind_agg_arg(
+    func: &AggFunc,
+    expr: &Expr,
+    schema: &SchemaRef,
+    name: &str,
+) -> Result<BoundAggArg> {
+    let empty = RecordBatch::new_empty(schema.clone());
+    let arg_dt = evaluate(&empty, expr)?.data_type().clone();
+    let ok = match func {
+        AggFunc::Count => true,
+        AggFunc::Sum | AggFunc::Avg => matches!(arg_dt, DataType::Int64 | DataType::Float64),
+        AggFunc::Min | AggFunc::Max => {
+            matches!(arg_dt, DataType::Int64 | DataType::Float64 | DataType::Utf8)
+        }
+    };
+    if !ok {
+        return Err(anyhow!(
+            "type error: {:?} is not supported for {:?} (column '{}')",
+            arg_dt,
+            func,
+            name
+        ));
+    }
+    let column = match expr {
+        Expr::Column(c) => Some(resolve_column(schema, c)?),
+        _ => None,
+    };
+    let out_type = match func {
+        AggFunc::Count => DataType::Int64,
+        AggFunc::Avg => DataType::Float64,
+        _ => arg_dt,
+    };
+    Ok(BoundAggArg { column, out_type })
+}
+
+impl BoundAggArg {
+    /// 非空バッチに対する引数の値を返す。
+    pub fn eval(&self, batch: &RecordBatch, expr: &Expr) -> Result<ArrayRef> {
+        match self.column {
+            Some(i) => Ok(batch.column(i).clone()),
+            None => evaluate(batch, expr),
+        }
+    }
 }
 
 /// ORDER BY の列を `schema` に対して束縛し、列の添字を返す。
