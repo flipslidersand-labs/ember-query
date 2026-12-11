@@ -7,7 +7,8 @@ use arrow::record_batch::RecordBatch;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{evaluate, resolve_column, scalar_key, Executor, ScalarKey};
+use super::bind::{bind_agg_arg, bind_column, BoundAggArg};
+use super::{scalar_key, Executor, ScalarKey};
 use crate::sql::ast::{AggFunc, Expr};
 
 /// A typed MIN/MAX candidate (keeps the input type, no f64 round trip).
@@ -70,30 +71,12 @@ impl AggState {
     }
 }
 
-/// Argument type of an aggregate, inferred by evaluating over an empty batch.
-fn check_agg_type(func: &AggFunc, dt: &DataType, name: &str) -> Result<()> {
-    let ok = match func {
-        AggFunc::Count => true,
-        AggFunc::Sum | AggFunc::Avg => matches!(dt, DataType::Int64 | DataType::Float64),
-        AggFunc::Min | AggFunc::Max => {
-            matches!(dt, DataType::Int64 | DataType::Float64 | DataType::Utf8)
-        }
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(anyhow!(
-            "type error: {:?} is not supported for {:?} (column '{}')",
-            dt,
-            func,
-            name
-        ))
-    }
-}
-
 pub struct HashAggExec {
     input: Box<dyn Executor>,
     group_by: Vec<String>,
+    /// 構築時に束縛した GROUP BY 列の添字
+    group_idx: Vec<usize>,
+    bound_aggs: Vec<BoundAggArg>,
     /// (function, argument expression, output column name)
     aggs: Vec<(AggFunc, Expr, String)>,
     out_schema: SchemaRef,
@@ -109,27 +92,20 @@ impl HashAggExec {
         let in_schema = input.schema();
 
         // Build output schema: group_by columns + agg output columns
+        // 列の存在と型は構築時に 1 回だけ検査する(0 行入力でも検出される)
         let mut fields = Vec::new();
+        let mut group_idx = Vec::new();
         for col in &group_by {
-            let i = resolve_column(&in_schema, col)
+            let i = bind_column(&in_schema, col)
                 .map_err(|e| anyhow!("GROUP BY column '{}': {}", col, e))?;
+            group_idx.push(i);
             fields.push(in_schema.field(i).clone());
         }
-        let empty = RecordBatch::new_empty(in_schema.clone());
+        let mut bound_aggs = Vec::new();
         for (func, expr, name) in &aggs {
-            let dt = if matches!(func, AggFunc::Count) {
-                // 0 行入力でも COUNT の引数の存在しない列を検出する
-                evaluate(&empty, expr)?;
-                DataType::Int64
-            } else {
-                let arg_dt = evaluate(&empty, expr)?.data_type().clone();
-                check_agg_type(func, &arg_dt, name)?;
-                match func {
-                    AggFunc::Avg => DataType::Float64,
-                    _ => arg_dt,
-                }
-            };
-            fields.push(Field::new(name, dt, true));
+            let b = bind_agg_arg(func, expr, &in_schema, name)?;
+            fields.push(Field::new(name, b.out_type.clone(), true));
+            bound_aggs.push(b);
         }
 
         let out_schema = Arc::new(Schema::new(fields));
@@ -137,6 +113,8 @@ impl HashAggExec {
         Ok(Self {
             input,
             group_by,
+            group_idx,
+            bound_aggs,
             aggs,
             out_schema,
             emitted: false,
@@ -152,20 +130,17 @@ impl HashAggExec {
         while let Some(batch) = self.input.next()? {
             // Extract group_by column arrays
             let group_arrays: Vec<ArrayRef> = self
-                .group_by
+                .group_idx
                 .iter()
-                .map(|col| {
-                    resolve_column(&batch.schema(), col)
-                        .map(|i| batch.column(i).clone())
-                        .map_err(|e| anyhow!("GROUP BY column '{}': {}", col, e))
-                })
-                .collect::<Result<_>>()?;
+                .map(|&i| batch.column(i).clone())
+                .collect();
 
             // Extract agg argument arrays
             let agg_arrays: Vec<ArrayRef> = self
                 .aggs
                 .iter()
-                .map(|(_, expr, _)| evaluate(&batch, expr))
+                .zip(&self.bound_aggs)
+                .map(|((_, expr, _), b)| b.eval(&batch, expr))
                 .collect::<Result<_>>()?;
 
             for row in 0..batch.num_rows() {
@@ -797,6 +772,28 @@ mod tests {
             vec![(AggFunc::Count, col("nope"), "c".into())]
         )
         .is_err());
+    }
+
+    // #211: 0 行入力でも集約の型・GROUP BY 列の存在が構築時に検査される(ガード)
+    #[test]
+    fn zero_row_input_still_rejects_bad_sum_type_and_group_column() {
+        let v: ArrayRef = Arc::new(StringArray::from(Vec::<&str>::new()));
+        let res = HashAggExec::new(
+            make_exec(vec![("v", v.clone())], true),
+            vec![],
+            vec![(AggFunc::Sum, col("v"), "x".into())],
+        );
+        assert!(res
+            .err()
+            .expect("type error")
+            .to_string()
+            .contains("type error"));
+        let res = HashAggExec::new(
+            make_exec(vec![("v", v)], true),
+            vec!["nope".to_string()],
+            vec![(AggFunc::Count, Expr::Wildcard, "c".into())],
+        );
+        assert!(res.err().expect("not found").to_string().contains("nope"));
     }
 
     #[test]
