@@ -1,11 +1,12 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use arrow::array::{Array, ArrayRef, UInt32Array};
 use arrow::compute::{concat_batches, take_record_batch, SortOptions};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use arrow::row::{RowConverter, SortField};
 
-use super::{resolve_column, Executor};
+use super::bind::bind_sort_key;
+use super::Executor;
 use crate::sql::ast::OrderByItem;
 
 /// Sort executor — collects all input rows, sorts in-memory, then streams output.
@@ -18,15 +19,16 @@ pub struct SortExec {
 impl SortExec {
     pub fn new(mut input: Box<dyn Executor>, order_by: Vec<OrderByItem>) -> Result<Self> {
         let schema = input.schema();
+
+        // 束縛(列の存在と型の検査)は構築時に 1 回。入力が 0 行でも検出する。
+        let sort_cols: Vec<(usize, bool)> = order_by
+            .iter()
+            .map(|ob| Ok((bind_sort_key(&schema, &ob.column)?, ob.asc)))
+            .collect::<Result<_>>()?;
+
         let mut all_batches: Vec<RecordBatch> = Vec::new();
         while let Some(rb) = input.next()? {
             all_batches.push(rb);
-        }
-
-        // 入力が 0 行でも存在しない ORDER BY 列は検出する
-        for ob in &order_by {
-            resolve_column(&schema, &ob.column)
-                .map_err(|e| anyhow!("ORDER BY column '{}': {}", ob.column, e))?;
         }
 
         if all_batches.is_empty() {
@@ -36,37 +38,21 @@ impl SortExec {
             });
         }
 
-        let sort_cols: Vec<(usize, bool)> = order_by
-            .iter()
-            .map(|ob| {
-                let idx = resolve_column(&schema, &ob.column)
-                    .map_err(|e| anyhow!("ORDER BY column '{}': {}", ob.column, e))?;
-                Ok((idx, ob.asc))
-            })
-            .collect::<Result<_>>()?;
-
         let merged = concat_batches(&schema, &all_batches)?;
 
         // Row format: byte-comparable keys with total float order; NULLS LAST for both directions.
         let fields = sort_cols
             .iter()
             .map(|&(ci, asc)| {
-                let dt = merged.column(ci).data_type().clone();
-                if !matches!(
-                    dt,
-                    DataType::Int64 | DataType::Float64 | DataType::Utf8 | DataType::Boolean
-                ) {
-                    return Err(anyhow!("ORDER BY on column type {:?} is not supported", dt));
-                }
-                Ok(SortField::new_with_options(
-                    dt,
+                SortField::new_with_options(
+                    merged.column(ci).data_type().clone(),
                     SortOptions {
                         descending: !asc,
                         nulls_first: false,
                     },
-                ))
+                )
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let key_cols: Vec<ArrayRef> = sort_cols
             .iter()
             .map(|&(ci, _)| merged.column(ci).clone())
@@ -381,6 +367,27 @@ mod tests {
     #[test]
     fn empty_input_yields_no_batches() {
         assert!(sorted(vec![], vec![("id", true)]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unsupported_column_type_errors_even_with_zero_rows() {
+        let s = Arc::new(Schema::new(vec![Field::new("flag", DataType::Int32, true)]));
+        let input = Box::new(VecExec {
+            schema: s,
+            batches: vec![],
+        });
+        let order_by = vec![OrderByItem {
+            column: "flag".to_string(),
+            asc: true,
+        }];
+        let err = SortExec::new(input, order_by).err().unwrap();
+        assert!(err.to_string().contains("not supported"), "{err}");
+    }
+
+    #[test]
+    fn unknown_column_errors_even_with_zero_rows() {
+        let err = sorted(vec![], vec![("nope", true)]).err().unwrap();
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 
     #[test]

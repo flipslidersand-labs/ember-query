@@ -3,6 +3,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use std::sync::Arc;
 
+use super::bind::bind_projection;
 use super::{evaluate, resolve_column, Executor};
 use crate::sql::ast::{Expr, SelectItem};
 
@@ -42,21 +43,11 @@ impl ProjectExec {
             }
         }
 
-        // 0 行入力でも存在しない列・型エラーを検出するため、空バッチで式を検証する。
-        // 集約を含む式は ProjectExec では評価できないので対象外。
-        let empty = RecordBatch::new_empty(in_schema.clone());
-        for (_, proj) in &projections {
-            if let Proj::Expr(expr) = proj {
-                if !crate::planner::logical::contains_agg(expr) {
-                    evaluate(&empty, expr)?;
-                }
-            }
-        }
-
-        // Build output schema
-        let fields: Vec<Field> = projections
-            .iter()
-            .map(|(name, proj)| match proj {
+        // Build output schema. 式は構築時に 1 回束縛し、0 行入力でも
+        // 存在しない列・型エラーを検出する(出力型も束縛の結果を使う)。
+        let mut fields: Vec<Field> = Vec::with_capacity(projections.len());
+        for (name, proj) in &projections {
+            let field = match proj {
                 // Keeps the source tag so a Sort above can still resolve `t.col`.
                 Proj::Input(i) => {
                     let src = in_schema.field(*i);
@@ -64,7 +55,8 @@ impl ProjectExec {
                         .with_metadata(src.metadata().clone())
                 }
                 Proj::Expr(expr) => {
-                    let dt = infer_expr_type(expr, &in_schema);
+                    // 集約を含む式は束縛対象外で、従来どおり Utf8。
+                    let dt = bind_projection(expr, &in_schema)?.unwrap_or(DataType::Utf8);
                     let f = Field::new(name, dt, true);
                     // A plain, unaliased column keeps its source tag so a Sort above can
                     // still resolve `t.col` (e.g. `SELECT t2.id ... ORDER BY t2.id`).
@@ -78,8 +70,9 @@ impl ProjectExec {
                         _ => f,
                     }
                 }
-            })
-            .collect();
+            };
+            fields.push(field);
+        }
 
         let out_schema = Arc::new(Schema::new(fields));
 
@@ -126,12 +119,56 @@ fn expr_name(expr: &Expr) -> String {
     }
 }
 
-/// Infer the output type by evaluating `expr` over an empty batch, so the
-/// declared schema always matches what `evaluate` produces. Expressions that
-/// cannot be evaluated here (e.g. aggregates) keep the legacy Utf8 fallback.
-fn infer_expr_type(expr: &Expr, schema: &SchemaRef) -> DataType {
-    let empty = RecordBatch::new_empty(schema.clone());
-    evaluate(&empty, expr)
-        .map(|a| a.data_type().clone())
-        .unwrap_or(DataType::Utf8)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::ast::{BinOp, Value};
+
+    struct Empty(SchemaRef);
+
+    impl Executor for Empty {
+        fn next(&mut self) -> Result<Option<RecordBatch>> {
+            Ok(None)
+        }
+        fn schema(&self) -> SchemaRef {
+            self.0.clone()
+        }
+    }
+
+    fn input() -> Box<dyn Executor> {
+        Box::new(Empty(Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new("price", DataType::Float64, true),
+        ]))))
+    }
+
+    fn item(e: Expr) -> Vec<SelectItem> {
+        vec![SelectItem::Expr(e, None)]
+    }
+
+    #[test]
+    fn unknown_column_errors_with_zero_rows() {
+        assert!(ProjectExec::new(input(), item(Expr::Column("nope".into()))).is_err());
+    }
+
+    #[test]
+    fn type_error_in_expr_errors_with_zero_rows() {
+        let e = Expr::BinOp {
+            op: BinOp::Add,
+            left: Box::new(Expr::Column("name".into())),
+            right: Box::new(Expr::Literal(Value::Int(1))),
+        };
+        assert!(ProjectExec::new(input(), item(e)).is_err());
+    }
+
+    #[test]
+    fn output_type_comes_from_binding() {
+        let e = Expr::BinOp {
+            op: BinOp::Add,
+            left: Box::new(Expr::Column("price".into())),
+            right: Box::new(Expr::Literal(Value::Int(1))),
+        };
+        let p = ProjectExec::new(input(), item(e)).unwrap();
+        assert_eq!(p.schema().field(0).data_type(), &DataType::Float64);
+    }
 }
