@@ -5,7 +5,8 @@ use arrow::record_batch::RecordBatch;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{evaluate, scalar_key, Executor, ScalarKey};
+use super::bind::bind_column;
+use super::{scalar_key, Executor, ScalarKey};
 use crate::sql::ast::Expr;
 
 /// Hash inner join executor.
@@ -18,7 +19,8 @@ pub struct HashJoinExec {
     /// Merged schema: left fields then right fields (with table prefix on collision)
     schema: SchemaRef,
     left: Box<dyn Executor>,
-    left_col: String,
+    /// 構築時に束縛した左キー列の添字
+    left_idx: usize,
     /// Whole build (right) side as one batch
     right_all: RecordBatch,
     build_map: HashMap<ScalarKey, Vec<u32>>,
@@ -71,27 +73,32 @@ impl HashJoinExec {
                 .map(|f| f.name().clone())
                 .collect::<Vec<_>>()
         };
-        for (col, schema) in [(&left_col, &ls), (&right_col, &rs)] {
-            if let Err(e) = crate::executor::resolve_column(schema, col) {
-                if !e.to_string().contains("not found") {
-                    return Err(e);
+        // 列の添字は構築時に 1 回だけ束縛する(バッチごとの名前解決をしない)。
+        let mut idx = [0usize; 2];
+        for (n, (col, schema)) in [(&left_col, &ls), (&right_col, &rs)]
+            .into_iter()
+            .enumerate()
+        {
+            match bind_column(schema, col) {
+                Ok(i) => idx[n] = i,
+                Err(e) => {
+                    if !e.to_string().contains("not found") {
+                        return Err(e);
+                    }
+                    return Err(anyhow!(
+                        "column '{col}' not found in JOIN ON: left schema {:?}, right schema {:?}",
+                        names(&ls),
+                        names(&rs)
+                    ));
                 }
-                return Err(anyhow!(
-                    "column '{col}' not found in JOIN ON: left schema {:?}, right schema {:?}",
-                    names(&ls),
-                    names(&rs)
-                ));
             }
         }
+        let [left_idx, right_idx] = idx;
 
         // Key types must be comparable: same type, or Int64/Float64 (promoted, #130).
         // Otherwise fail now like WHERE does, instead of silently matching nothing (#190).
-        let lt = ls
-            .field(crate::executor::resolve_column(&ls, &left_col)?)
-            .data_type();
-        let rt = rs
-            .field(crate::executor::resolve_column(&rs, &right_col)?)
-            .data_type();
+        let lt = ls.field(left_idx).data_type();
+        let rt = rs.field(right_idx).data_type();
         let numeric = |t: &DataType| matches!(t, DataType::Int64 | DataType::Float64);
         if lt != rt && !(numeric(lt) && numeric(rt)) {
             return Err(anyhow!(
@@ -111,7 +118,7 @@ impl HashJoinExec {
         // Build hash map: typed key → right row indices (in order). NULL keys are skipped.
         let mut build_map: HashMap<ScalarKey, Vec<u32>> = HashMap::new();
         if right_all.num_rows() > 0 {
-            let key_arr = eval_column_str(&right_all, &right_col)?;
+            let key_arr = right_all.column(right_idx).clone();
             for r_idx in 0..right_all.num_rows() {
                 if let Some(key) = join_key(&key_arr, r_idx)? {
                     build_map
@@ -128,7 +135,7 @@ impl HashJoinExec {
         Ok(HashJoinExec {
             schema,
             left,
-            left_col,
+            left_idx,
             right_all,
             build_map,
             cur: None,
@@ -142,7 +149,7 @@ impl HashJoinExec {
             if batch.num_rows() == 0 {
                 continue;
             }
-            let probe = eval_column_str(&batch, &self.left_col)?;
+            let probe = batch.column(self.left_idx).clone();
             self.cur = Some(Probe {
                 batch,
                 probe,
@@ -263,11 +270,6 @@ fn column_name(expr: &Expr) -> Option<String> {
     } else {
         None
     }
-}
-
-/// Evaluate a join key column (possibly qualified like "t1.col").
-fn eval_column_str(batch: &RecordBatch, col: &str) -> Result<ArrayRef> {
-    evaluate(batch, &Expr::Column(col.to_string()))
 }
 
 /// Returns `None` for NULL (SQL: NULL matches nothing).
