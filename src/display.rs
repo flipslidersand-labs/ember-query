@@ -122,7 +122,15 @@ fn format_value(arr: &dyn Array, row: usize, dt: &DataType) -> String {
         }
         DataType::Float64 => {
             let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
-            format!("{:.4}", a.value(row))
+            let v = a.value(row);
+            let s = format!("{v:.4}");
+            // A nonzero value that rounds to 0.0000 would look like zero: show it in
+            // scientific notation (e.g. `1e-5`) instead.
+            if v.is_finite() && v != 0.0 && !s.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+                format!("{v:e}")
+            } else {
+                s
+            }
         }
         DataType::Boolean => {
             let a = arr.as_any().downcast_ref::<BooleanArray>().unwrap();
@@ -187,6 +195,22 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[2], "1.2346 | true | a    | <Binary>");
         assert_eq!(lines[3], "NULL   | NULL | NULL | <Binary>");
+    }
+
+    #[test]
+    fn small_nonzero_floats_are_not_shown_as_zero() {
+        let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
+        let col: ArrayRef = Arc::new(Float64Array::from(vec![
+            0.00001, -0.00001, 1.5, 10.0, 0.0, 0.0001,
+        ]));
+        let out = format_batch(&[RecordBatch::try_new(schema, vec![col]).unwrap()]);
+        let lines: Vec<&str> = out.lines().map(str::trim_end).collect();
+        assert_eq!(lines[2], "1e-5");
+        assert_eq!(lines[3], "-1e-5");
+        assert_eq!(lines[4], "1.5000");
+        assert_eq!(lines[5], "10.0000");
+        assert_eq!(lines[6], "0.0000");
+        assert_eq!(lines[7], "0.0001");
     }
 
     #[test]
