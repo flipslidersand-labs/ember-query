@@ -309,6 +309,78 @@ fn as_bool<'a>(arr: &'a ArrayRef, op: &str, side: &str) -> Result<&'a BooleanArr
         .ok_or_else(|| anyhow!("{op} requires boolean {side}"))
 }
 
+fn is_comparison(op: &BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+    )
+}
+
+/// Int64 `i` と Float64 `f` の大小を厳密に比べる。NaN だけは従来どおり f64 の全順序で比べる。
+fn int_float_ordering(i: i64, f: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if f.is_nan() {
+        return (i as f64).total_cmp(&f);
+    }
+    if f >= 9_223_372_036_854_775_808.0 {
+        return Ordering::Less;
+    }
+    if f < -9_223_372_036_854_775_808.0 {
+        return Ordering::Greater;
+    }
+    let t = f.trunc();
+    // |f| < 2^63 なので t は i64 に収まる
+    match i.cmp(&(t as i64)) {
+        Ordering::Equal => {
+            // 整数部が同じなら小数部で決まる(f - t は -0.0 でも 0 と同じ扱い)
+            let frac = f - t;
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        o => o,
+    }
+}
+
+/// `ints` と `floats` を行ごとに比べる。`swapped` なら元の式は `floats op ints`。
+fn exact_int_float_cmp(
+    op: &BinOp,
+    ints: &ArrayRef,
+    floats: &ArrayRef,
+    swapped: bool,
+) -> Result<ArrayRef> {
+    use std::cmp::Ordering;
+    let ia = ints.as_any().downcast_ref::<Int64Array>().expect("Int64");
+    let fa = floats
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("Float64");
+    let out: BooleanArray = ia
+        .iter()
+        .zip(fa.iter())
+        .map(|(i, f)| {
+            let (i, f) = (i?, f?);
+            let mut o = int_float_ordering(i, f);
+            if swapped {
+                o = o.reverse();
+            }
+            Some(match op {
+                BinOp::Eq => o == Ordering::Equal,
+                BinOp::Ne => o != Ordering::Equal,
+                BinOp::Lt => o == Ordering::Less,
+                BinOp::Le => o != Ordering::Greater,
+                BinOp::Gt => o == Ordering::Greater,
+                _ => o != Ordering::Less,
+            })
+        })
+        .collect();
+    Ok(Arc::new(out))
+}
+
 fn apply_binop(op: &BinOp, l: &ArrayRef, r: &ArrayRef) -> Result<ArrayRef> {
     use arrow::compute::kernels::cmp as kcmp;
 
@@ -324,6 +396,15 @@ fn apply_binop(op: &BinOp, l: &ArrayRef, r: &ArrayRef) -> Result<ArrayRef> {
         _ => DataType::Int64,
     };
     let (l, r) = (&coerce_null(l, &target)?, &coerce_null(r, &target)?);
+
+    // Int64 と Float64 の比較は f64 に丸めず厳密に行う(2^53 超で別の整数が等しくなるのを避ける)
+    if is_comparison(op) {
+        match (l.data_type(), r.data_type()) {
+            (DataType::Int64, DataType::Float64) => return exact_int_float_cmp(op, l, r, false),
+            (DataType::Float64, DataType::Int64) => return exact_int_float_cmp(op, r, l, true),
+            _ => {}
+        }
+    }
 
     // Int64 と Float64 の混在は Int64 側を Float64 に揃える(arrow は暗黙変換しない)
     let (l, r) = match (l.data_type(), r.data_type()) {
@@ -1094,5 +1175,74 @@ mod resolve_column_tests {
         }
         assert_eq!(resolve_column(&s, "a.id").unwrap(), 0);
         assert_eq!(resolve_column(&s, "total").unwrap(), 1);
+    }
+}
+
+#[cfg(test)]
+mod int_float_cmp_tests {
+    use super::*;
+
+    fn cmp(op: BinOp, i: Vec<Option<i64>>, f: Vec<Option<f64>>) -> Vec<Option<bool>> {
+        let l: ArrayRef = Arc::new(Int64Array::from(i));
+        let r: ArrayRef = Arc::new(Float64Array::from(f));
+        let got = apply_binop(&op, &l, &r).unwrap();
+        let b = got.as_any().downcast_ref::<BooleanArray>().unwrap();
+        b.iter().collect()
+    }
+
+    const P53: i64 = 9_007_199_254_740_992;
+
+    #[test]
+    fn int_above_2p53_is_not_equal_to_neighbouring_float() {
+        let f = Some(P53 as f64);
+        assert_eq!(cmp(BinOp::Eq, vec![Some(P53 + 1)], vec![f]), [Some(false)]);
+        assert_eq!(cmp(BinOp::Eq, vec![Some(P53)], vec![f]), [Some(true)]);
+        assert_eq!(cmp(BinOp::Ne, vec![Some(P53 + 1)], vec![f]), [Some(true)]);
+        assert_eq!(cmp(BinOp::Gt, vec![Some(P53 + 1)], vec![f]), [Some(true)]);
+        assert_eq!(cmp(BinOp::Lt, vec![Some(P53 - 1)], vec![f]), [Some(true)]);
+        assert_eq!(cmp(BinOp::Ge, vec![Some(P53 + 1)], vec![f]), [Some(true)]);
+        assert_eq!(cmp(BinOp::Le, vec![Some(P53 + 1)], vec![f]), [Some(false)]);
+    }
+
+    #[test]
+    fn fractional_and_out_of_range_floats() {
+        let one = |op, i, f| cmp(op, vec![Some(i)], vec![Some(f)])[0];
+        assert_eq!(one(BinOp::Lt, 1, 1.5), Some(true));
+        assert_eq!(one(BinOp::Gt, 2, 1.5), Some(true));
+        assert_eq!(one(BinOp::Lt, -2, -1.5), Some(true));
+        assert_eq!(one(BinOp::Gt, -1, -1.5), Some(true));
+        assert_eq!(one(BinOp::Eq, 1, 1.5), Some(false));
+        assert_eq!(one(BinOp::Eq, 0, -0.0), Some(true));
+        assert_eq!(one(BinOp::Lt, i64::MAX, 9.3e18), Some(true));
+        assert_eq!(
+            one(BinOp::Lt, i64::MAX, 9_223_372_036_854_775_808.0),
+            Some(true)
+        );
+        assert_eq!(one(BinOp::Gt, i64::MIN, -9.3e18), Some(true));
+        assert_eq!(
+            one(BinOp::Eq, i64::MIN, -9_223_372_036_854_775_808.0),
+            Some(true)
+        );
+        assert_eq!(one(BinOp::Lt, i64::MAX, f64::INFINITY), Some(true));
+        assert_eq!(one(BinOp::Gt, i64::MIN, f64::NEG_INFINITY), Some(true));
+    }
+
+    #[test]
+    fn null_and_nan_behaviour_kept() {
+        let got = cmp(
+            BinOp::Eq,
+            vec![None, Some(1), Some(1)],
+            vec![Some(1.0), None, Some(f64::NAN)],
+        );
+        assert_eq!(got, [None, None, Some(false)]);
+    }
+
+    #[test]
+    fn float_on_left_is_symmetric() {
+        let l: ArrayRef = Arc::new(Float64Array::from(vec![P53 as f64]));
+        let r: ArrayRef = Arc::new(Int64Array::from(vec![P53 + 1]));
+        let got = apply_binop(&BinOp::Lt, &l, &r).unwrap();
+        let b = got.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert!(b.value(0));
     }
 }
