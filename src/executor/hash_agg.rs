@@ -5,6 +5,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::bind::{bind_agg_arg, bind_column, BoundAggArg};
@@ -122,10 +123,14 @@ impl HashAggExec {
     }
 
     fn run(&mut self) -> Result<RecordBatch> {
-        // group key -> (per-agg states)
-        let mut map: HashMap<Vec<Option<ScalarKey>>, Vec<AggState>> = HashMap::new();
+        // group key -> 位置。キーは Rc で key_order と共有し、二重に持たない(#234)
+        let mut map: HashMap<Rc<Vec<Option<ScalarKey>>>, usize> = HashMap::new();
         // Preserve insertion order for deterministic output
-        let mut key_order: Vec<Vec<Option<ScalarKey>>> = Vec::new();
+        let mut key_order: Vec<Rc<Vec<Option<ScalarKey>>>> = Vec::new();
+        // key_order と同じ位置に、グループごとの集約状態
+        // (グループごとの Vec を作らず、1 本の Vec に aggs.len() 個ずつ並べる)
+        let n_aggs = self.aggs.len();
+        let mut all_states: Vec<AggState> = Vec::new();
 
         while let Some(batch) = self.input.next()? {
             // Extract group_by column arrays
@@ -150,10 +155,18 @@ impl HashAggExec {
                     .map(|arr| scalar_key(arr, row))
                     .collect::<Result<_>>()?;
 
-                let states = map.entry(key.clone()).or_insert_with(|| {
-                    key_order.push(key.clone());
-                    self.aggs.iter().map(|_| AggState::new()).collect()
-                });
+                let pos = match map.get(&key) {
+                    Some(&p) => p,
+                    None => {
+                        let p = key_order.len();
+                        let rc = Rc::new(key);
+                        map.insert(rc.clone(), p);
+                        key_order.push(rc);
+                        all_states.extend((0..n_aggs).map(|_| AggState::new()));
+                        p
+                    }
+                };
+                let states = &mut all_states[pos * n_aggs..(pos + 1) * n_aggs];
 
                 // Update each aggregate
                 for (agg_idx, (func, expr, _)) in self.aggs.iter().enumerate() {
@@ -177,9 +190,10 @@ impl HashAggExec {
 
         // If no input rows and no group_by, emit one row for COUNT(*) etc.
         if key_order.is_empty() && self.group_by.is_empty() {
-            key_order.push(vec![]);
-            map.insert(vec![], self.aggs.iter().map(|_| AggState::new()).collect());
+            key_order.push(Rc::new(vec![]));
+            all_states.extend((0..n_aggs).map(|_| AggState::new()));
         }
+        drop(map);
 
         // Build output RecordBatch
         let mut columns: Vec<ArrayRef> = Vec::new();
@@ -198,8 +212,9 @@ impl HashAggExec {
             let arr = build_agg_column(
                 func,
                 self.out_schema.field(gb_len + agg_idx).data_type(),
-                &key_order,
-                &map,
+                &all_states,
+                n_aggs,
+                key_order.len(),
                 agg_idx,
             )?;
             columns.push(arr);
@@ -267,7 +282,7 @@ fn update_value(st: &mut AggState, func: &AggFunc, arr: &ArrayRef, row: usize) -
 
 fn build_group_column(
     dt: &DataType,
-    key_order: &[Vec<Option<ScalarKey>>],
+    key_order: &[Rc<Vec<Option<ScalarKey>>>],
     col_idx: usize,
 ) -> Result<ArrayRef> {
     match dt {
@@ -328,11 +343,12 @@ fn build_group_column(
 fn build_agg_column(
     func: &AggFunc,
     dt: &DataType,
-    key_order: &[Vec<Option<ScalarKey>>],
-    map: &HashMap<Vec<Option<ScalarKey>>, Vec<AggState>>,
+    all_states: &[AggState],
+    n_aggs: usize,
+    n_groups: usize,
     agg_idx: usize,
 ) -> Result<ArrayRef> {
-    let states = key_order.iter().map(|k| &map[k][agg_idx]);
+    let states = (0..n_groups).map(|g| &all_states[g * n_aggs + agg_idx]);
     // NULL when the group saw no non-NULL value.
     let pick = |s: &AggState| -> Option<Val> {
         if s.count == 0 {
