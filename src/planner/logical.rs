@@ -255,7 +255,7 @@ pub fn build(
     let mut items = stmt.select.clone();
     if !aggs.is_empty() || !stmt.group_by.is_empty() || nested_agg {
         items = agg_select_list(&stmt.select, &stmt.group_by)?;
-        check_unique_agg_outputs(&stmt.group_by, &aggs)?;
+        check_unique_agg_outputs(&stmt.select)?;
         plan = LogicalPlan::Aggregate {
             input: Box::new(plan),
             group_by: stmt.group_by.clone(),
@@ -301,8 +301,12 @@ fn agg_select_list(select: &[SelectItem], group_by: &[String]) -> Result<Vec<Sel
                 anyhow::bail!("SELECT * is not supported in aggregate queries")
             }
             SelectItem::Expr(Expr::Agg { .. }, alias) => {
-                let name = alias.clone().unwrap_or_else(|| format!("agg_{}", i));
-                Ok(SelectItem::Expr(Expr::Column(name), None))
+                // Pick the aggregate by its internal name; show the alias.
+                let shown = alias.clone().unwrap_or_else(|| format!("agg_{}", i));
+                Ok(SelectItem::Expr(
+                    Expr::Column(agg_internal_name(i)),
+                    Some(shown),
+                ))
             }
             SelectItem::Expr(expr, _) => {
                 check_grouped(expr, group_by)?;
@@ -312,12 +316,24 @@ fn agg_select_list(select: &[SelectItem], group_by: &[String]) -> Result<Vec<Sel
         .collect()
 }
 
-/// The Project above the Aggregate resolves columns by name, so a duplicate
-/// output name would silently pick the first column.
-fn check_unique_agg_outputs(group_by: &[String], aggs: &[(AggFunc, Expr, String)]) -> Result<()> {
-    let mut seen: Vec<&str> = group_by.iter().map(String::as_str).collect();
-    for (_, _, name) in aggs {
-        if seen.contains(&name.as_str()) {
+/// Internal Aggregate output name. `__` names cannot be written by users (as
+/// with `__ob_i`), so they never collide with an alias or an input column.
+fn agg_internal_name(i: usize) -> String {
+    format!("__agg_{i}")
+}
+
+/// Names the user wrote (aggregate aliases, selected plain columns) must not
+/// repeat: ORDER BY could not tell them apart. Auto names (`agg_N`) and
+/// unselected GROUP BY columns are not checked; the Project picks by internal name.
+fn check_unique_agg_outputs(select: &[SelectItem]) -> Result<()> {
+    let mut seen: Vec<&str> = Vec::new();
+    for item in select {
+        let name = match item {
+            SelectItem::Expr(Expr::Agg { .. }, Some(a)) => a.as_str(),
+            SelectItem::Expr(Expr::Column(c), None) => c.as_str(),
+            _ => continue,
+        };
+        if seen.contains(&name) {
             anyhow::bail!("duplicate output column name '{}' in aggregate query", name);
         }
         seen.push(name);
@@ -485,8 +501,8 @@ fn collect_aggs(select: &[SelectItem]) -> Vec<(AggFunc, Expr, String)> {
     let mut result = Vec::new();
     for (i, item) in select.iter().enumerate() {
         if let SelectItem::Expr(Expr::Agg { func, expr: arg }, alias) = item {
-            let name = alias.clone().unwrap_or_else(|| format!("agg_{}", i));
-            result.push((func.clone(), *arg.clone(), name));
+            let _ = alias;
+            result.push((func.clone(), *arg.clone(), agg_internal_name(i)));
         }
     }
     result
@@ -614,7 +630,7 @@ mod tests {
         match *input {
             LogicalPlan::Aggregate { aggs, .. } => {
                 let names: Vec<&str> = aggs.iter().map(|(_, _, n)| n.as_str()).collect();
-                assert_eq!(names, vec!["agg_0", "total", "agg_2"]);
+                assert_eq!(names, vec!["__agg_0", "__agg_1", "__agg_2"]);
                 assert_eq!(aggs[0].0, AggFunc::Count);
                 assert_eq!(aggs[0].1, Expr::Wildcard);
                 assert_eq!(aggs[1].0, AggFunc::Sum);
@@ -634,7 +650,7 @@ mod tests {
         match *input {
             LogicalPlan::Aggregate { aggs, .. } => {
                 assert_eq!(aggs.len(), 1);
-                assert_eq!(aggs[0].2, "agg_1");
+                assert_eq!(aggs[0].2, "__agg_1");
             }
             other => panic!("expected Aggregate, got {:?}", other),
         }
@@ -649,7 +665,7 @@ mod tests {
         assert_eq!(
             exprs,
             vec![
-                SelectItem::Expr(Expr::Column("n".to_string()), None),
+                SelectItem::Expr(Expr::Column("__agg_0".to_string()), Some("n".to_string())),
                 SelectItem::Expr(Expr::Column("name".to_string()), None),
             ]
         );
@@ -805,7 +821,7 @@ mod tests {
         assert_eq!(lines[0], "Project [2 exprs]");
         assert_eq!(
             lines[1],
-            "  Aggregate [group_by=[\"name\"], aggs=Count(Wildcard) AS n]"
+            "  Aggregate [group_by=[\"name\"], aggs=Count(Wildcard) AS __agg_1]"
         );
         assert!(
             lines[2].starts_with("    Join [right=b.csv, on="),

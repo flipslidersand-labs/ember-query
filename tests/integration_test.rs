@@ -464,13 +464,36 @@ fn test_agg_alias_colliding_with_group_column_is_error() {
     assert!(err.to_string().contains("duplicate"), "{err}");
 }
 
+// #231: an alias equal to an internal/auto name or to an unselected input
+// column is not a collision.
 #[test]
-fn test_agg_alias_colliding_with_auto_name_is_error() {
-    let res = run_query(
+fn test_agg_alias_equal_to_auto_name_is_ok() -> Result<()> {
+    let batches = run_query(
         &fixture("orders.csv"),
         "SELECT COUNT(*) AS agg_1, SUM(qty) FROM orders",
+    )?;
+    assert_eq!(batches[0].schema().field(0).name(), "agg_1");
+    assert_eq!(batches[0].schema().field(1).name(), "agg_1");
+    Ok(())
+}
+
+#[test]
+fn test_agg_alias_equal_to_unselected_group_column_is_ok() -> Result<()> {
+    let batches = run_query(
+        &fixture("orders.csv"),
+        "SELECT COUNT(*) AS region FROM orders GROUP BY orders.region",
+    )?;
+    assert_eq!(rows_of(&batches), strs(&[&["3"], &["3"]]));
+    Ok(())
+}
+
+#[test]
+fn test_agg_duplicate_alias_is_error() {
+    let res = run_query(
+        &fixture("orders.csv"),
+        "SELECT COUNT(*) AS x, SUM(qty) AS x FROM orders",
     );
-    let err = res.expect_err("duplicate aggregate output name must be an error");
+    let err = res.expect_err("duplicate alias must be an error");
     assert!(err.to_string().contains("duplicate"), "{err}");
 }
 

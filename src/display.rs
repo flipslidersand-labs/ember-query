@@ -23,6 +23,29 @@ pub fn escape_control(s: &str) -> String {
     out
 }
 
+/// Maximum display columns of one cell (or header). Longer text is cut and ends with `…`.
+pub const MAX_CELL_WIDTH: usize = 256;
+
+/// Cut `s` to at most `MAX_CELL_WIDTH` display columns, marking the cut with `…`.
+fn truncate_cell(s: String) -> String {
+    // Every char is at least 0 columns wide, so short byte length is not a proof; check width.
+    if s.len() <= MAX_CELL_WIDTH || s.width() <= MAX_CELL_WIDTH {
+        return s;
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if w + cw > MAX_CELL_WIDTH - 1 {
+            break;
+        }
+        w += cw;
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
 /// Pretty-print batches as one aligned ASCII table on stdout.
 pub fn print_batch(batches: &[RecordBatch]) {
     print!("{}", format_batch(batches));
@@ -41,7 +64,7 @@ pub fn format_batch(batches: &[RecordBatch]) -> String {
     let names: Vec<String> = schema
         .fields()
         .iter()
-        .map(|f| escape_control(f.name()))
+        .map(|f| truncate_cell(escape_control(f.name())))
         .collect();
 
     // Stringify every cell, column-major, across all batches.
@@ -107,7 +130,7 @@ fn format_value(arr: &dyn Array, row: usize, dt: &DataType) -> String {
         }
         DataType::Utf8 => {
             let a = arr.as_any().downcast_ref::<StringArray>().unwrap();
-            escape_control(a.value(row))
+            truncate_cell(escape_control(a.value(row)))
         }
         _ => format!("<{:?}>", dt),
     }
@@ -273,6 +296,38 @@ mod tests {
         assert!(!out.contains('\x1b') && !out.contains('\x07'), "{out:?}");
         assert!(out.contains("\\x1b]0;pwned\\x07\\x1b[31mRED"), "{out:?}");
         assert!(out.contains("h\\x1b[2J"), "{out:?}");
+    }
+
+    #[test]
+    fn long_cell_is_truncated_with_ellipsis_and_output_stays_small() {
+        let long = "x".repeat(1 << 20);
+        let rows: Vec<Option<&str>> = std::iter::once(Some(long.as_str()))
+            .chain(std::iter::repeat_n(Some("a"), 299))
+            .collect();
+        let out = format_batch(&[str_batch("s", rows)]);
+        assert!(out.len() < 200_000, "len={}", out.len());
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 302);
+        assert_eq!(lines[2], format!("{}…", "x".repeat(MAX_CELL_WIDTH - 1)));
+        assert!(lines.iter().all(|l| l.width() <= MAX_CELL_WIDTH));
+    }
+
+    #[test]
+    fn cell_at_exact_limit_is_not_truncated() {
+        let s = "y".repeat(MAX_CELL_WIDTH);
+        let out = format_batch(&[utf8_batch("s", &s)]);
+        assert_eq!(out.lines().nth(2).unwrap(), s);
+    }
+
+    #[test]
+    fn fullwidth_truncation_never_exceeds_limit() {
+        let s = "日".repeat(1000);
+        let out = format_batch(&[utf8_batch("s", &s)]);
+        let line = out.lines().nth(2).unwrap().trim_end();
+        assert!(line.ends_with('…'));
+        assert!(line.width() <= MAX_CELL_WIDTH);
+        // 127 full-width chars (254 cols) + "…" (1 col); a 128th would exceed 255.
+        assert_eq!(line.chars().count(), 128);
     }
 
     #[test]
