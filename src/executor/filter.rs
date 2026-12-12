@@ -46,13 +46,7 @@ impl Executor for FilterExec {
 }
 
 fn filter_batch(batch: &RecordBatch, mask: &arrow::array::BooleanArray) -> Result<RecordBatch> {
-    let columns: Vec<_> = batch
-        .columns()
-        .iter()
-        .map(|col| compute::filter(col.as_ref(), mask).map_err(anyhow::Error::from))
-        .collect::<Result<Vec<_>>>()?;
-
-    RecordBatch::try_new(batch.schema(), columns).map_err(anyhow::Error::from)
+    compute::filter_record_batch(batch, mask).map_err(anyhow::Error::from)
 }
 
 #[cfg(test)]
