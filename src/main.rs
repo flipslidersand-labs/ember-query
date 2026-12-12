@@ -86,8 +86,8 @@ fn run() -> Result<()> {
 
     if cli.explain {
         let plan = logical_plan.explain(0);
-        let plan: Vec<String> = plan.split('\n').map(display::escape_control).collect();
-        println!("Logical Plan:\n{}", plan.join("\n"));
+        // Values are already escaped inside explain(); only plan newlines remain.
+        println!("Logical Plan:\n{plan}");
         return Ok(());
     }
 
