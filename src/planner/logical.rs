@@ -1,6 +1,7 @@
 use anyhow::Result;
 
 use crate::catalog::TableSchema;
+use crate::display::escape_control;
 use crate::executor::same_column;
 use crate::sql::ast::{AggFunc, Expr, OrderByItem, SelectItem, SelectStmt};
 
@@ -50,6 +51,8 @@ pub enum LogicalPlan {
 }
 
 impl LogicalPlan {
+    /// Values taken from input (paths, column names, aliases) go through
+    /// `escape_control` so a newline in one cannot split a plan line (#223).
     pub fn explain(&self, depth: usize) -> String {
         let indent = "  ".repeat(depth);
         match self {
@@ -57,11 +60,11 @@ impl LogicalPlan {
                 format!(
                     "{}Scan [{}] columns=[{}]",
                     indent,
-                    path,
+                    escape_control(path),
                     schema
                         .columns
                         .iter()
-                        .map(|c| format!("{}:{:?}", c.name, c.data_type))
+                        .map(|c| format!("{}:{:?}", escape_control(&c.name), c.data_type))
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
@@ -95,7 +98,7 @@ impl LogicalPlan {
                     indent,
                     group_by,
                     aggs.iter()
-                        .map(|(f, e, n)| format!("{:?}({:?}) AS {}", f, e, n))
+                        .map(|(f, e, n)| format!("{:?}({:?}) AS {}", f, e, escape_control(n)))
                         .collect::<Vec<_>>()
                         .join(", "),
                     input.explain(depth + 1)
@@ -110,7 +113,7 @@ impl LogicalPlan {
                 format!(
                     "{}Join [right={}, on={:?}]\n{}",
                     indent,
-                    right_path,
+                    escape_control(right_path),
                     on,
                     left.explain(depth + 1)
                 )
@@ -831,6 +834,35 @@ mod tests {
             let err = plan(sql).expect_err(sql).to_string();
             assert!(err.contains("ambiguous"), "{sql}: {err}");
         }
+    }
+
+    #[test]
+    fn explain_escapes_newlines_in_values_without_splitting_lines() {
+        let s = schema(&[("a\nb", DataType::Int64), ("c\x1b", DataType::Int64)]);
+        let scan = LogicalPlan::Scan {
+            path: "d\ne.csv".into(),
+            schema: s.clone(),
+            table: "t".into(),
+        };
+        let agg = LogicalPlan::Aggregate {
+            input: Box::new(scan.clone()),
+            group_by: vec!["a\nb".into()],
+            aggs: vec![(AggFunc::Count, Expr::Wildcard, "n\nx".into())],
+        };
+        let join = LogicalPlan::Join {
+            left: Box::new(agg),
+            right_path: "r\nj.csv".into(),
+            right_schema: s,
+            right_table: "r".into(),
+            on: Expr::Wildcard,
+        };
+        let out = join.explain(0);
+        let lines: Vec<&str> = out.split('\n').collect();
+        assert_eq!(lines.len(), 3, "{out:?}");
+        assert!(lines[2].contains("[d\\ne.csv] columns=[a\\nb:Int64, c\\x1b:Int64]"));
+        assert!(lines[1].contains("AS n\\nx"), "{}", lines[1]);
+        assert!(lines[0].contains("right=r\\nj.csv"), "{}", lines[0]);
+        assert!(!out.contains('\x1b'));
     }
 
     #[test]
