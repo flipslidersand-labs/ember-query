@@ -175,7 +175,10 @@ pub fn evaluate(batch: &RecordBatch, expr: &Expr) -> Result<ArrayRef> {
 
         Expr::BinOp { op, left, right } => {
             let l = evaluate_operand(batch, left)?;
-            let r = evaluate_operand(batch, right)?;
+            let r = match op {
+                BinOp::And | BinOp::Or => evaluate_logical_rhs(batch, op, &l, right)?,
+                _ => evaluate_operand(batch, right)?,
+            };
             apply_binop(op, &l, &r)
         }
 
@@ -242,6 +245,44 @@ fn evaluate_operand(batch: &RecordBatch, expr: &Expr) -> Result<ArrayRef> {
         )),
         _ => evaluate(batch, expr),
     }
+}
+
+/// AND/OR の右辺を評価する。左辺が結果を決める行(AND: false、OR: true)は右辺を評価しない。
+/// 右辺は残りの行だけに絞ったバッチで評価し、結果を元の行位置に戻す(飛ばした行は NULL。
+/// 左辺が決める行なので Kleene の結果は変わらない)。0 行のバッチでも右辺は評価するので、
+/// 型エラー・未知の列は従来どおり検出される。
+fn evaluate_logical_rhs(
+    batch: &RecordBatch,
+    op: &BinOp,
+    l: &ArrayRef,
+    right: &Expr,
+) -> Result<ArrayRef> {
+    let decisive = matches!(op, BinOp::Or);
+    let l = coerce_null(l, &DataType::Boolean)?;
+    let Some(lb) = l.as_any().downcast_ref::<BooleanArray>() else {
+        // 左辺が非 Boolean: apply_binop が lhs のエラーを返す
+        return evaluate_operand(batch, right);
+    };
+    let keep: BooleanArray = lb.iter().map(|v| Some(v != Some(decisive))).collect();
+    if keep.true_count() == keep.len() {
+        return evaluate_operand(batch, right);
+    }
+    let sub = compute::filter_record_batch(batch, &keep)?;
+    let r = coerce_null(&evaluate_operand(&sub, right)?, &DataType::Boolean)?;
+    let Some(rb) = r.as_any().downcast_ref::<BooleanArray>() else {
+        return Ok(r); // apply_binop が rhs のエラーを返す
+    };
+    let mut it = rb.iter();
+    let full: BooleanArray = (0..keep.len())
+        .map(|i| {
+            if keep.value(i) {
+                it.next().flatten()
+            } else {
+                None
+            }
+        })
+        .collect();
+    Ok(Arc::new(full) as ArrayRef)
 }
 
 fn coerce_null(arr: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
@@ -707,6 +748,71 @@ mod eval_semantics_tests {
         // TRUE OR NULL = TRUE, FALSE OR NULL = NULL
         let or = evaluate(&b, &bin(BinOp::Or, col("a"), lit(Value::Null))).unwrap();
         assert_eq!(bools(&or), vec![T, T, T, N, N, N, N, N, N]);
+    }
+
+    // ── AND/OR の短絡(左辺が決める行は右辺を評価しない) ──
+
+    fn qty_batch(qty: Vec<Option<i64>>) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("qty", DataType::Int64, true)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(qty)) as ArrayRef]).unwrap()
+    }
+
+    fn qty_cmp(op: BinOp, v: i64) -> Expr {
+        bin(op, col("qty"), lit(Value::Int(v)))
+    }
+
+    fn ten_div_qty_gt_1() -> Expr {
+        let div = bin(BinOp::Div, lit(Value::Int(10)), col("qty"));
+        bin(BinOp::Gt, div, lit(Value::Int(1)))
+    }
+
+    #[test]
+    fn and_skips_rhs_for_rows_where_lhs_is_false() {
+        let b = qty_batch(vec![Some(0), Some(5)]);
+        let e = bin(BinOp::And, qty_cmp(BinOp::Gt, 0), ten_div_qty_gt_1());
+        assert_eq!(bools(&evaluate(&b, &e).unwrap()), vec![F, T]);
+    }
+
+    #[test]
+    fn or_skips_rhs_for_rows_where_lhs_is_true() {
+        let b = qty_batch(vec![Some(0), Some(5)]);
+        let e = bin(BinOp::Or, qty_cmp(BinOp::Eq, 0), ten_div_qty_gt_1());
+        assert_eq!(bools(&evaluate(&b, &e).unwrap()), vec![T, T]);
+    }
+
+    #[test]
+    fn short_circuit_keeps_kleene_for_null_lhs() {
+        // NULL 行は右辺を評価する: NULL AND false = false、NULL OR true = true
+        let b = qty_batch(vec![None, Some(0), Some(5), Some(20)]);
+        let and = bin(BinOp::And, qty_cmp(BinOp::Gt, 0), lit(Value::Bool(false)));
+        assert_eq!(bools(&evaluate(&b, &and).unwrap()), vec![F, F, F, F]);
+        let or = bin(BinOp::Or, qty_cmp(BinOp::Gt, 10), lit(Value::Bool(true)));
+        assert_eq!(bools(&evaluate(&b, &or).unwrap()), vec![T, T, T, T]);
+        let and_n = bin(BinOp::And, qty_cmp(BinOp::Gt, 0), qty_cmp(BinOp::Lt, 10));
+        assert_eq!(bools(&evaluate(&b, &and_n).unwrap()), vec![N, F, T, F]);
+        let and_null_rhs = bin(BinOp::And, qty_cmp(BinOp::Gt, 3), lit(Value::Null));
+        assert_eq!(
+            bools(&evaluate(&b, &and_null_rhs).unwrap()),
+            vec![N, F, N, N]
+        );
+    }
+
+    #[test]
+    fn short_circuit_still_detects_rhs_errors_without_evaluated_rows() {
+        let empty = qty_batch(vec![]);
+        let all_excluded = qty_batch(vec![Some(0), Some(0)]);
+        for b in [&empty, &all_excluded] {
+            for (op, lhs) in [
+                (BinOp::And, qty_cmp(BinOp::Gt, 0)),
+                (BinOp::Or, qty_cmp(BinOp::Eq, 0)),
+            ] {
+                let unknown = bin(op.clone(), lhs.clone(), col("nope"));
+                assert!(evaluate(b, &unknown).is_err());
+                let non_bool = bin(op, lhs, col("qty"));
+                let err = evaluate(b, &non_bool).unwrap_err();
+                assert!(err.to_string().contains("requires boolean rhs"), "{err}");
+            }
+        }
     }
 
     // ── ゼロ除算 ──
