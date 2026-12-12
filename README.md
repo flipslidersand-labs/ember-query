@@ -29,6 +29,7 @@ Limits / 制約:
 - Float64 推論は有限の十進表記(数字・小数点・指数・符号)のみ。`nan`/`inf`/`infinity` は Float と見なさず、その列は Utf8 になる / Float inference accepts finite decimals only; `nan`/`inf`/`infinity` columns stay Utf8
 - i64 に収まらない整数値(例 `99999999999999999999`)を含む列は、値が丸まらないよう Float64 ではなく Utf8 になる / A column containing an integer literal outside i64 range stays Utf8 instead of being rounded to Float64
 - 端末への出力(表のセル・列名・エラー文・`--explain`)では制御文字(C0/DEL/C1。ESC・改行・タブ・CR を含む)を `\x1b` `\n` `\t` のように可視表記へエスケープする(バックスラッシュ自体は変換しない) / Control characters (C0/DEL/C1, incl. ESC, newline, tab, CR) are escaped (e.g. `\x1b`, `\n`) in terminal output
+- 表のセル・列名は表示幅 256 桁までで、超えた分は切り捨てて末尾に `…` を付ける(出力が入力の何百倍にも膨らむのを防ぐ) / Table cells and headers are capped at 256 display columns; longer text is cut and ends with `…`
 - 1 レコード(クォート内改行を含む)は 16 MiB まで、列数は 10000 まで。超えるとエラー / A record (incl. quoted newlines) is limited to 16 MiB and a header to 10000 columns; larger input is an error
 - JOIN は 1 クエリ 32 個まで。超えると構文エラー / At most 32 JOINs per query; more is a syntax error
 - ダブルクォート `"..."` は未対応(引用識別子にも文字列にもならず構文エラー)。文字列はシングルクォート `'...'` / Double quotes `"..."` are not supported (syntax error; neither identifier nor string); use single quotes for strings
