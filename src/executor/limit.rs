@@ -6,8 +6,8 @@ use super::Executor;
 
 pub struct LimitExec {
     input: Box<dyn Executor>,
+    /// Rows still allowed. Zero also means finished (limit reached or input exhausted).
     remaining: u64,
-    done: bool,
 }
 
 impl LimitExec {
@@ -15,7 +15,6 @@ impl LimitExec {
         Self {
             input,
             remaining: n,
-            done: false,
         }
     }
 }
@@ -26,32 +25,21 @@ impl Executor for LimitExec {
     }
 
     fn next(&mut self) -> Result<Option<RecordBatch>> {
-        if self.done || self.remaining == 0 {
+        if self.remaining == 0 {
             return Ok(None);
         }
 
-        match self.input.next()? {
-            None => {
-                self.done = true;
-                Ok(None)
-            }
-            Some(batch) => {
-                let rows = batch.num_rows() as u64;
-                if rows <= self.remaining {
-                    self.remaining -= rows;
-                    if self.remaining == 0 {
-                        self.done = true;
-                    }
-                    Ok(Some(batch))
-                } else {
-                    // Slice to exactly `remaining` rows
-                    let take = self.remaining as usize;
-                    let sliced = batch.slice(0, take);
-                    self.remaining = 0;
-                    self.done = true;
-                    Ok(Some(sliced))
-                }
-            }
+        let Some(batch) = self.input.next()? else {
+            self.remaining = 0;
+            return Ok(None);
+        };
+        let rows = batch.num_rows() as u64;
+        let take = rows.min(self.remaining);
+        self.remaining -= take;
+        if take < rows {
+            Ok(Some(batch.slice(0, take as usize)))
+        } else {
+            Ok(Some(batch))
         }
     }
 }
