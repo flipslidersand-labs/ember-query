@@ -55,7 +55,11 @@ impl HashJoinExec {
             let only = |c: &str, here: &Schema, there: &Schema| {
                 tagged_in(here, c) == Some(true) && tagged_in(there, c) == Some(false)
             };
-            only(l, &rs, &ls) || only(r, &ls, &rs)
+            // Unqualified: only the other side has it. A name on both sides stays put (#92).
+            let bare = |c: &str, here: &SchemaRef, there: &SchemaRef| {
+                !c.contains('.') && bind_column(here, c).is_err() && bind_column(there, c).is_ok()
+            };
+            only(l, &rs, &ls) || only(r, &ls, &rs) || bare(l, &ls, &rs) || bare(r, &rs, &ls)
         };
         if misplaced(&left_col, &right_col) {
             std::mem::swap(&mut left_col, &mut right_col);
