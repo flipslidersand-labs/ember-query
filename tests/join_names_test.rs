@@ -153,3 +153,28 @@ fn join_on_missing_column_error_names_both_schemas() {
         "{err}"
     );
 }
+
+/// #232: unqualified ON columns written in reversed order still resolve.
+#[test]
+fn join_on_unqualified_reversed_sides_resolve() -> Result<()> {
+    let b = run_query_in_dir(
+        "232",
+        &[("a", "id,v\n1,10\n2,20\n"), ("b", "id,w\n7,10\n8,30\n")],
+        "SELECT a.id, b.id FROM a JOIN b ON w = v",
+    )?;
+    assert_eq!(rows_of(&b), strs(&[&["1", "7"]]));
+    Ok(())
+}
+
+/// #232: a name present on both sides is not swapped (#92 stays fixed).
+#[test]
+fn join_on_unqualified_shared_name_is_not_swapped() -> Result<()> {
+    let b = run_query_in_dir(
+        "232b",
+        &[("a", "id,v\n1,10\n2,20\n"), ("b", "id,w\n7,10\n2,30\n")],
+        "SELECT a.id, b.id FROM a JOIN b ON id = w",
+    );
+    // `id` exists on both sides, so it stays on the left: a.id = b.w never matches.
+    assert_eq!(rows_of(&b?), Vec::<Vec<String>>::new());
+    Ok(())
+}
