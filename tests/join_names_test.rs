@@ -178,3 +178,20 @@ fn join_on_unqualified_shared_name_is_not_swapped() -> Result<()> {
     assert_eq!(rows_of(&b?), Vec::<Vec<String>>::new());
     Ok(())
 }
+
+/// #254: an unqualified ON column ambiguous on one side is an error, not a swap.
+#[test]
+fn join_on_unqualified_ambiguous_column_is_error_not_swapped() {
+    let err = run_query_in_dir(
+        "254",
+        &[
+            ("a", "id,v,w\n1,5,5\n"),
+            ("b", "id,v\n1,5\n"),
+            ("c", "v,w\n5,5\n"),
+        ],
+        "SELECT * FROM a JOIN b ON a.id = b.id JOIN c ON v = w",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("ambiguous"), "{err}");
+}
