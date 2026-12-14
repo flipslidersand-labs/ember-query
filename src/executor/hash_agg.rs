@@ -1,7 +1,5 @@
 use anyhow::{anyhow, Result};
-use arrow::array::{
-    ArrayRef, Float64Array, Float64Builder, Int64Array, Int64Builder, StringArray, StringBuilder,
-};
+use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use std::collections::HashMap;
@@ -285,59 +283,54 @@ fn build_group_column(
     key_order: &[Rc<Vec<Option<ScalarKey>>>],
     col_idx: usize,
 ) -> Result<ArrayRef> {
-    match dt {
-        DataType::Int64 => {
-            let mut b = Int64Builder::new();
-            for key in key_order {
-                match key.get(col_idx) {
-                    Some(Some(ScalarKey::Int(i))) => b.append_value(*i),
-                    _ => b.append_null(),
-                }
-            }
-            Ok(Arc::new(b.finish()) as ArrayRef)
-        }
-        DataType::Utf8 => {
-            let mut b = StringBuilder::new();
-            for key in key_order {
-                match key.get(col_idx) {
-                    Some(Some(ScalarKey::Str(s))) => b.append_value(s),
-                    _ => b.append_null(),
-                }
-            }
-            Ok(Arc::new(b.finish()) as ArrayRef)
-        }
-        DataType::Float64 => {
-            let mut b = Float64Builder::new();
-            for key in key_order {
-                match key.get(col_idx) {
-                    Some(Some(ScalarKey::Float(bits))) => b.append_value(f64::from_bits(*bits)),
-                    _ => b.append_null(),
-                }
-            }
-            Ok(Arc::new(b.finish()) as ArrayRef)
-        }
-        DataType::Boolean => {
-            let mut b = arrow::array::BooleanBuilder::new();
-            for key in key_order {
-                match key.get(col_idx) {
-                    Some(Some(ScalarKey::Bool(v))) => b.append_value(*v),
-                    _ => b.append_null(),
-                }
-            }
-            Ok(Arc::new(b.finish()) as ArrayRef)
-        }
-        _ => {
-            let mut b = StringBuilder::new();
-            for key in key_order {
-                match key.get(col_idx) {
-                    Some(Some(ScalarKey::Str(s))) => b.append_value(s),
-                    Some(Some(ScalarKey::Int(i))) => b.append_value(i.to_string()),
-                    _ => b.append_null(),
-                }
-            }
-            Ok(Arc::new(b.finish()) as ArrayRef)
-        }
-    }
+    let keys = || {
+        key_order
+            .iter()
+            .map(|k| k.get(col_idx).and_then(|v| v.as_ref()))
+    };
+    Ok(match dt {
+        DataType::Int64 => Arc::new(
+            keys()
+                .map(|k| match k {
+                    Some(ScalarKey::Int(i)) => Some(*i),
+                    _ => None,
+                })
+                .collect::<Int64Array>(),
+        ),
+        DataType::Utf8 => Arc::new(
+            keys()
+                .map(|k| match k {
+                    Some(ScalarKey::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect::<StringArray>(),
+        ),
+        DataType::Float64 => Arc::new(
+            keys()
+                .map(|k| match k {
+                    Some(ScalarKey::Float(bits)) => Some(f64::from_bits(*bits)),
+                    _ => None,
+                })
+                .collect::<Float64Array>(),
+        ),
+        DataType::Boolean => Arc::new(
+            keys()
+                .map(|k| match k {
+                    Some(ScalarKey::Bool(v)) => Some(*v),
+                    _ => None,
+                })
+                .collect::<BooleanArray>(),
+        ),
+        _ => Arc::new(
+            keys()
+                .map(|k| match k {
+                    Some(ScalarKey::Str(s)) => Some(s.clone()),
+                    Some(ScalarKey::Int(i)) => Some(i.to_string()),
+                    _ => None,
+                })
+                .collect::<StringArray>(),
+        ),
+    })
 }
 
 fn build_agg_column(
@@ -362,45 +355,33 @@ fn build_agg_column(
             _ => s.max.clone(),
         }
     };
-    match (func, dt) {
-        (AggFunc::Count, _) => {
-            let mut b = Int64Builder::new();
-            for s in states {
-                b.append_value(s.count);
-            }
-            Ok(Arc::new(b.finish()) as ArrayRef)
-        }
-        (_, DataType::Int64) => {
-            let mut b = Int64Builder::new();
-            for s in states {
-                match pick(s) {
-                    Some(Val::Int(i)) => b.append_value(i),
-                    _ => b.append_null(),
-                }
-            }
-            Ok(Arc::new(b.finish()) as ArrayRef)
-        }
-        (_, DataType::Float64) => {
-            let mut b = Float64Builder::new();
-            for s in states {
-                match pick(s) {
-                    Some(Val::Float(f)) => b.append_value(f),
-                    _ => b.append_null(),
-                }
-            }
-            Ok(Arc::new(b.finish()) as ArrayRef)
-        }
-        _ => {
-            let mut b = StringBuilder::new();
-            for s in states {
-                match pick(s) {
-                    Some(Val::Str(v)) => b.append_value(v),
-                    _ => b.append_null(),
-                }
-            }
-            Ok(Arc::new(b.finish()) as ArrayRef)
-        }
-    }
+    Ok(match (func, dt) {
+        (AggFunc::Count, _) => Arc::new(states.map(|s| Some(s.count)).collect::<Int64Array>()),
+        (_, DataType::Int64) => Arc::new(
+            states
+                .map(|s| match pick(s) {
+                    Some(Val::Int(i)) => Some(i),
+                    _ => None,
+                })
+                .collect::<Int64Array>(),
+        ),
+        (_, DataType::Float64) => Arc::new(
+            states
+                .map(|s| match pick(s) {
+                    Some(Val::Float(f)) => Some(f),
+                    _ => None,
+                })
+                .collect::<Float64Array>(),
+        ),
+        _ => Arc::new(
+            states
+                .map(|s| match pick(s) {
+                    Some(Val::Str(v)) => Some(v),
+                    _ => None,
+                })
+                .collect::<StringArray>(),
+        ),
+    })
 }
 
 #[cfg(test)]
