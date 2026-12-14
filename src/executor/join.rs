@@ -57,7 +57,10 @@ impl HashJoinExec {
             };
             // Unqualified: only the other side has it. A name on both sides stays put (#92).
             let bare = |c: &str, here: &SchemaRef, there: &SchemaRef| {
-                !c.contains('.') && bind_column(here, c).is_err() && bind_column(there, c).is_ok()
+                // Only "not found" counts as absent; ambiguous must surface later (#254).
+                !c.contains('.')
+                    && bind_column(here, c).is_err_and(|e| e.to_string().contains("not found"))
+                    && bind_column(there, c).is_ok()
             };
             only(l, &rs, &ls) || only(r, &ls, &rs) || bare(l, &ls, &rs) || bare(r, &rs, &ls)
         };
