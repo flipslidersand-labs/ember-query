@@ -88,23 +88,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use std::sync::Arc;
 
-    struct VecExec {
-        schema: SchemaRef,
-        batches: Vec<RecordBatch>,
-    }
-
-    impl Executor for VecExec {
-        fn next(&mut self) -> Result<Option<RecordBatch>> {
-            Ok(if self.batches.is_empty() {
-                None
-            } else {
-                Some(self.batches.remove(0))
-            })
-        }
-        fn schema(&self) -> SchemaRef {
-            self.schema.clone()
-        }
-    }
+    use crate::test_util::VecExec;
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -127,10 +111,7 @@ mod tests {
     }
 
     fn sorted(batches: Vec<RecordBatch>, order: Vec<(&str, bool)>) -> Result<Vec<RecordBatch>> {
-        let input = Box::new(VecExec {
-            schema: schema(),
-            batches,
-        });
+        let input = Box::new(VecExec::new(schema(), batches));
         let order_by = order
             .into_iter()
             .map(|(c, asc)| OrderByItem {
@@ -184,10 +165,7 @@ mod tests {
     }
 
     fn flag_out(schema: SchemaRef, batch: RecordBatch, asc: bool) -> Result<Vec<Option<i64>>> {
-        let input = Box::new(VecExec {
-            schema,
-            batches: vec![batch],
-        });
+        let input = Box::new(VecExec::new(schema, vec![batch]));
         let order_by = vec![OrderByItem {
             column: "flag".to_string(),
             asc,
@@ -372,10 +350,7 @@ mod tests {
     #[test]
     fn unsupported_column_type_errors_even_with_zero_rows() {
         let s = Arc::new(Schema::new(vec![Field::new("flag", DataType::Int32, true)]));
-        let input = Box::new(VecExec {
-            schema: s,
-            batches: vec![],
-        });
+        let input = Box::new(VecExec::new(s, vec![]));
         let order_by = vec![OrderByItem {
             column: "flag".to_string(),
             asc: true,

@@ -388,23 +388,7 @@ fn build_agg_column(
 mod tests {
     use super::*;
 
-    struct MockExec {
-        schema: SchemaRef,
-        batches: Vec<RecordBatch>,
-    }
-
-    impl Executor for MockExec {
-        fn next(&mut self) -> Result<Option<RecordBatch>> {
-            Ok(if self.batches.is_empty() {
-                None
-            } else {
-                Some(self.batches.remove(0))
-            })
-        }
-        fn schema(&self) -> SchemaRef {
-            self.schema.clone()
-        }
-    }
+    use crate::test_util::VecExec;
 
     fn run_agg(vals: Vec<Option<i64>>, aggs: Vec<(AggFunc, Expr, String)>) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
@@ -414,7 +398,7 @@ mod tests {
             let arr: Int64Array = vals.into_iter().collect();
             vec![RecordBatch::try_new(schema.clone(), vec![Arc::new(arr) as ArrayRef]).unwrap()]
         };
-        let input = Box::new(MockExec { schema, batches });
+        let input = Box::new(VecExec::new(schema, batches));
         let mut exec = HashAggExec::new(input, vec![], aggs).unwrap();
         exec.next().unwrap().unwrap()
     }
@@ -472,7 +456,7 @@ mod tests {
             let arrays = cols.into_iter().map(|(_, a)| a).collect();
             vec![RecordBatch::try_new(schema.clone(), arrays).unwrap()]
         };
-        Box::new(MockExec { schema, batches })
+        Box::new(VecExec::new(schema, batches))
     }
 
     fn run_group(
@@ -759,10 +743,7 @@ mod tests {
     #[test]
     fn count_of_missing_column_is_error_even_without_rows() {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
-        let input = Box::new(MockExec {
-            schema,
-            batches: vec![],
-        });
+        let input = Box::new(VecExec::new(schema, vec![]));
         assert!(HashAggExec::new(
             input,
             vec![],

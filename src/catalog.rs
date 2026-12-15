@@ -352,29 +352,7 @@ impl ColState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct TmpCsv(PathBuf);
-
-    impl TmpCsv {
-        fn new(content: &str) -> Self {
-            static N: AtomicUsize = AtomicUsize::new(0);
-            let p = std::env::temp_dir().join(format!(
-                "ember_query_catalog_{}_{}.csv",
-                std::process::id(),
-                N.fetch_add(1, Ordering::SeqCst)
-            ));
-            std::fs::write(&p, content).unwrap();
-            TmpCsv(p)
-        }
-    }
-
-    impl Drop for TmpCsv {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
+    use crate::test_util::TmpCsv;
 
     fn types(content: &str) -> Vec<DataType> {
         let f = TmpCsv::new(content);
