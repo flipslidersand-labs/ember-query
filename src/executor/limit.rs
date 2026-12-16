@@ -52,26 +52,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    /// Stub that yields prepared batches and counts `next()` calls.
-    struct VecExec {
-        schema: SchemaRef,
-        batches: Vec<RecordBatch>,
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl Executor for VecExec {
-        fn next(&mut self) -> Result<Option<RecordBatch>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(if self.batches.is_empty() {
-                None
-            } else {
-                Some(self.batches.remove(0))
-            })
-        }
-        fn schema(&self) -> SchemaRef {
-            self.schema.clone()
-        }
-    }
+    use crate::test_util::VecExec;
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
@@ -87,12 +68,8 @@ mod tests {
 
     /// Run LimitExec over `batches`; returns (output batches, input next() call count).
     fn run(batches: Vec<RecordBatch>, n: u64) -> (Vec<RecordBatch>, usize) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let input = Box::new(VecExec {
-            schema: schema(),
-            batches,
-            calls: calls.clone(),
-        });
+        let input = Box::new(VecExec::new(schema(), batches));
+        let calls = input.calls.clone();
         let mut exec = LimitExec::new(input, n);
         let mut out = vec![];
         while let Some(b) = exec.next().unwrap() {

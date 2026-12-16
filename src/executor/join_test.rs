@@ -27,35 +27,7 @@ mod tests {
         RecordBatch::try_new(schema, arrays).unwrap()
     }
 
-    struct VecExec {
-        schema: Arc<Schema>,
-        batches: Vec<RecordBatch>,
-        idx: usize,
-    }
-
-    impl VecExec {
-        fn new(schema: Arc<Schema>, batches: Vec<RecordBatch>) -> Self {
-            VecExec {
-                schema,
-                batches,
-                idx: 0,
-            }
-        }
-    }
-
-    impl Executor for VecExec {
-        fn next(&mut self) -> anyhow::Result<Option<RecordBatch>> {
-            if self.idx >= self.batches.len() {
-                return Ok(None);
-            }
-            let b = self.batches[self.idx].clone();
-            self.idx += 1;
-            Ok(Some(b))
-        }
-        fn schema(&self) -> Arc<Schema> {
-            self.schema.clone()
-        }
-    }
+    use crate::test_util::VecExec;
 
     #[test]
     fn inner_join_matches_on_id() {

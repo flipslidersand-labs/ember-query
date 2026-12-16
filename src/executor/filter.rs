@@ -57,23 +57,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use std::sync::Arc;
 
-    struct VecExec {
-        schema: SchemaRef,
-        batches: Vec<RecordBatch>,
-    }
-
-    impl Executor for VecExec {
-        fn next(&mut self) -> Result<Option<RecordBatch>> {
-            Ok(if self.batches.is_empty() {
-                None
-            } else {
-                Some(self.batches.remove(0))
-            })
-        }
-        fn schema(&self) -> SchemaRef {
-            self.schema.clone()
-        }
-    }
+    use crate::test_util::VecExec;
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]))
@@ -92,14 +76,7 @@ mod tests {
     }
 
     fn exec(batches: Vec<RecordBatch>, pred: Expr) -> FilterExec {
-        FilterExec::new(
-            Box::new(VecExec {
-                schema: schema(),
-                batches,
-            }),
-            pred,
-        )
-        .unwrap()
+        FilterExec::new(Box::new(VecExec::new(schema(), batches)), pred).unwrap()
     }
 
     fn values(b: &RecordBatch) -> Vec<Option<i64>> {
@@ -143,10 +120,7 @@ mod tests {
     #[test]
     fn non_boolean_predicate_is_error() {
         let res = FilterExec::new(
-            Box::new(VecExec {
-                schema: schema(),
-                batches: vec![batch(vec![Some(1)])],
-            }),
+            Box::new(VecExec::new(schema(), vec![batch(vec![Some(1)])])),
             Expr::Column("x".into()),
         );
         let err = res.err().expect("must fail at construction");
@@ -168,13 +142,7 @@ mod tests {
             left: Box::new(Expr::Column("nope".into())),
             right: Box::new(Expr::Literal(Value::Int(1))),
         };
-        let res = FilterExec::new(
-            Box::new(VecExec {
-                schema: schema(),
-                batches: vec![],
-            }),
-            pred,
-        );
+        let res = FilterExec::new(Box::new(VecExec::new(schema(), vec![])), pred);
         let err = res.err().expect("must fail on unknown column");
         assert!(err.to_string().contains("not found"), "{err}");
     }
@@ -182,10 +150,7 @@ mod tests {
     #[test]
     fn non_boolean_predicate_errors_even_on_empty_input() {
         let res = FilterExec::new(
-            Box::new(VecExec {
-                schema: schema(),
-                batches: vec![],
-            }),
+            Box::new(VecExec::new(schema(), vec![])),
             Expr::Column("x".into()),
         );
         let err = res.err().expect("must fail on non-boolean predicate");

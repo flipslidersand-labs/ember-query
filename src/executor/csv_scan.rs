@@ -185,34 +185,8 @@ impl ColBuilder {
 mod tests {
     use super::*;
     use crate::catalog::{infer_schema, ColumnDef};
+    use crate::test_util::TmpCsv;
     use arrow::array::{Array, BooleanArray, Int64Array, StringArray};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Temp CSV that is removed on drop.
-    struct TmpCsv(PathBuf);
-
-    impl TmpCsv {
-        fn new(content: &str) -> Self {
-            static N: AtomicUsize = AtomicUsize::new(0);
-            let p = std::env::temp_dir().join(format!(
-                "ember_query_csv_scan_{}_{}.csv",
-                std::process::id(),
-                N.fetch_add(1, Ordering::SeqCst)
-            ));
-            std::fs::write(&p, content).unwrap();
-            TmpCsv(p)
-        }
-        fn path(&self) -> &str {
-            self.0.to_str().unwrap()
-        }
-    }
-
-    impl Drop for TmpCsv {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
 
     fn schema_of(cols: &[(&str, DataType)]) -> TableSchema {
         TableSchema {
