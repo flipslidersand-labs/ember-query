@@ -16,6 +16,11 @@ CSV ファイル向けの軽量分析ワークロード用ベクトル化 SQL �
 | Tests / テスト | Unit + E2E (`cargo test`) | 単体・E2E テストあり |
 | Parquet | Not supported (planned) | 未対応(計画中) |
 
+## Analysis / 分析
+
+- [Analysis](docs/analysis.md) (Japanese): guidelines for changes, assessment, and improvements / 改修の指針・観点別の評価・改善点
+- [Metrics](docs/metrics.csv): weekly commits, pull requests, and issues / 週ごとのコミット・PR・Issue など
+
 ## Supported SQL / 対応する SQL
 
 - `SELECT` (`*`, 式, `AS` 別名) / `FROM <表> [別名]`
