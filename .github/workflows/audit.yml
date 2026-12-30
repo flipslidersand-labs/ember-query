@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   cargo-audit:
-    runs-on: ${{ vars.GATE_RUNNER }}
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER }}
     permissions:
       contents: read
       checks: write # audit-check が結果を Check Run として書く
